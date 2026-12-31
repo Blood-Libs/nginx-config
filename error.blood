@@ -1,0 +1,351 @@
+/// Source spans, defensive parse limits (`NginxLimits`), compact zero-alloc
+/// error taxonomy (`NginxError`), and ASCII/byte comparison helpers.
+///
+/// Every type in this module is `@derive(Copy, Eq, Show)` so lexer, streaming,
+/// and error paths execute with 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace nginx_config
+
+/// Default maximum nested block depth (`http -> server -> location -> if ...`).
+pub const DEFAULT_MAX_DEPTH: u64 = 64u64
+
+/// Default maximum total directives per configuration file.
+pub const DEFAULT_MAX_DIRECTIVES: u64 = 100_000u64
+
+/// Default maximum arguments per single directive.
+pub const DEFAULT_MAX_ARGS: u64 = 256u64
+
+/// Hard compile-time ceiling for fixed stack depth in zero-alloc streaming.
+pub const STREAM_MAX_DEPTH: u64 = 64u64
+
+/// Source byte span `[start, end)` with 1-based `line` and `col` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Inclusive byte offset in the input buffer.
+    pub start: u64
+    /// Exclusive byte offset in the input buffer.
+    pub end: u64
+    /// 1-based line number where the span starts.
+    pub line: u64
+    /// 1-based column number where the span starts.
+    pub col: u64
+}
+
+/// Construct a new [[Span]].
+@inline(always)
+pub fn Span.new(start: u64, end: u64, line: u64, col: u64) -> Span {
+    Span { start: start, end: end, line: line, col: col }
+}
+
+/// Construct a zero-length [[Span]] at `(offset, line, col)`.
+@inline(always)
+pub fn Span.point(offset: u64, line: u64, col: u64) -> Span {
+    Span { start: offset, end: offset, line: line, col: col }
+}
+
+/// Construct an empty synthetic [[Span]] at byte 0, line 1, col 1.
+@inline(always)
+pub fn Span.zero() -> Span {
+    Span { start: 0u64, end: 0u64, line: 1u64, col: 1u64 }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Return `true` when the span is empty.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the byte slice covered by `s` inside `data`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Defensive parser and streaming limits guarding against DoS / deep nesting.
+@derive(Copy, Eq, Show)
+pub struct NginxLimits {
+    /// Maximum nested `{ ... }` block depth (clamped to `STREAM_MAX_DEPTH` in streaming).
+    pub max_depth: u64
+    /// Maximum total directives allowed in a single document.
+    pub max_directives: u64
+    /// Maximum arguments allowed on a single directive.
+    pub max_args_per_directive: u64
+}
+
+/// Default balanced limits (`max_depth = 64`, `max_directives = 100_000`, `max_args = 256`).
+@inline
+pub fn NginxLimits.default() -> NginxLimits {
+    NginxLimits {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_directives: DEFAULT_MAX_DIRECTIVES,
+        max_args_per_directive: DEFAULT_MAX_ARGS,
+    }
+}
+
+/// Stricter limits suited for untrusted configuration snippets.
+@inline
+pub fn NginxLimits.strict() -> NginxLimits {
+    NginxLimits {
+        max_depth: 16u64,
+        max_directives: 10_000u64,
+        max_args_per_directive: 64u64,
+    }
+}
+
+/// Recoverable lexing, parsing, streaming, and semantic-extraction errors.
+@derive(Copy, Eq, Show)
+pub enum NginxError {
+    /// Input bytes were not valid UTF-8.
+    InvalidUtf8 { pub offset: u64 }
+    /// Single- or double-quoted string reached EOF without closing quote.
+    UnterminatedString { pub quote: u8, pub span: Span }
+    /// Unquoted `${...` variable interpolation reached EOF without closing `}`.
+    UnterminatedVarBrace { pub span: Span }
+    /// Unexpected token (e.g., stray `;`, `{` without directive name, or unexpected construct).
+    UnexpectedToken { pub span: Span }
+    /// Encountered `}` with no matching opening `{`.
+    UnexpectedBlockEnd { pub span: Span }
+    /// Reached EOF while one or more `{ ... }` blocks remained unclosed.
+    UnclosedBlock { pub span: Span }
+    /// Directive reached EOF or `}` without `;` or `{`.
+    MissingTerminator { pub span: Span }
+    /// Unexpected end of input.
+    UnexpectedEof { pub span: Span }
+    /// Block nesting exceeded `NginxLimits.max_depth`.
+    MaxDepthExceeded { pub max_depth: u64, pub span: Span }
+    /// Directive count exceeded `NginxLimits.max_directives`.
+    MaxDirectivesExceeded { pub max_directives: u64, pub span: Span }
+    /// Argument count on one directive exceeded `NginxLimits.max_args_per_directive`.
+    MaxArgsExceeded { pub max_args: u64, pub span: Span }
+    /// Malformed directive structure or invalid keyword value.
+    InvalidDirective { pub span: Span }
+    /// Malformed `listen` directive specification.
+    InvalidListen { pub span: Span }
+    /// Malformed `location` directive specification.
+    InvalidLocation { pub span: Span }
+    /// Malformed `server` entry inside an `upstream` block.
+    InvalidUpstreamServer { pub span: Span }
+    /// Malformed `return` directive specification.
+    InvalidReturn { pub span: Span }
+    /// Caller-provided fixed output buffer was too small.
+    BufferTooSmall { pub required: u64 }
+}
+
+/// Extract the primary source [[Span]] associated with an [[NginxError]].
+pub fn NginxError.span(err: NginxError) -> Span {
+    match err {
+        .InvalidUtf8 { offset } => Span.point(offset, 1u64, 1u64),
+        .UnterminatedString { span, .. } => span,
+        .UnterminatedVarBrace { span } => span,
+        .UnexpectedToken { span } => span,
+        .UnexpectedBlockEnd { span } => span,
+        .UnclosedBlock { span } => span,
+        .MissingTerminator { span } => span,
+        .UnexpectedEof { span } => span,
+        .MaxDepthExceeded { span, .. } => span,
+        .MaxDirectivesExceeded { span, .. } => span,
+        .MaxArgsExceeded { span, .. } => span,
+        .InvalidDirective { span } => span,
+        .InvalidListen { span } => span,
+        .InvalidLocation { span } => span,
+        .InvalidUpstreamServer { span } => span,
+        .InvalidReturn { span } => span,
+        .BufferTooSmall { .. } => Span.zero(),
+    }
+}
+
+/// Format a human-readable diagnostic string for an [[NginxError]].
+pub fn NginxError.describe(err: NginxError) -> str {
+    let sp: Span = err.span()
+    match err {
+        .InvalidUtf8 { offset } => "invalid UTF-8 at byte $offset",
+        .UnterminatedString { quote, .. } => {
+            if quote == 0x27u8 {
+                "unterminated single-quoted string at ${sp.line}:${sp.col}"
+            } else {
+                "unterminated double-quoted string at ${sp.line}:${sp.col}"
+            }
+        }
+        .UnterminatedVarBrace { .. } => "unterminated $${...} variable at ${sp.line}:${sp.col}",
+        .UnexpectedToken { .. } => "unexpected token at ${sp.line}:${sp.col}",
+        .UnexpectedBlockEnd { .. } => "unexpected '}' without matching '{' at ${sp.line}:${sp.col}",
+        .UnclosedBlock { .. } => "unclosed '{' block started at ${sp.line}:${sp.col}",
+        .MissingTerminator { .. } => "missing ';' or '{' terminator for directive at ${sp.line}:${sp.col}",
+        .UnexpectedEof { .. } => "unexpected end of input at ${sp.line}:${sp.col}",
+        .MaxDepthExceeded { max_depth, .. } => "block nesting exceeded limit ($max_depth) at ${sp.line}:${sp.col}",
+        .MaxDirectivesExceeded { max_directives, .. } => "directive count exceeded limit ($max_directives) at ${sp.line}:${sp.col}",
+        .MaxArgsExceeded { max_args, .. } => "argument count exceeded limit ($max_args) at ${sp.line}:${sp.col}",
+        .InvalidDirective { .. } => "invalid directive at ${sp.line}:${sp.col}",
+        .InvalidListen { .. } => "invalid listen directive at ${sp.line}:${sp.col}",
+        .InvalidLocation { .. } => "invalid location directive at ${sp.line}:${sp.col}",
+        .InvalidUpstreamServer { .. } => "invalid upstream server directive at ${sp.line}:${sp.col}",
+        .InvalidReturn { .. } => "invalid return directive at ${sp.line}:${sp.col}",
+        .BufferTooSmall { required } => "output buffer too small (need $required bytes)",
+    }
+}
+
+/// Exact byte-slice equality helper (0 heap allocs).
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Check if byte slice `a` starts with prefix `p` (0 heap allocs).
+@inline
+pub fn bytes_starts_with(a: [u8], p: [u8]) -> bool {
+    let pn: u64 = p.len()
+    if a.len() < pn {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if a[i] != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Check if byte `b` is a valid Nginx variable-name start (`A-Z`, `a-z`, `_`, `0-9` for `$1`).
+@inline(always)
+pub fn is_var_start_byte(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8
+}
+
+/// Check if byte `b` is a valid Nginx variable-name continuation (`A-Z`, `a-z`, `0-9`, `_`).
+@inline(always)
+pub fn is_var_cont_byte(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8
+}
+
+/// Parse an unsigned decimal `u64` from ASCII digits (0 heap allocs).
+@inline
+pub fn parse_ascii_u64(b: [u8]) -> Option<u64> {
+    let n: u64 = b.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x30u8 || c > 0x39u8 {
+            return .None
+        }
+        let d: u64 = (c - 0x30u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parse a signed decimal `i32` from ASCII bytes (0 heap allocs).
+@inline
+pub fn parse_ascii_i32(b: [u8]) -> Option<i32> {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg: bool = b[0u64] == 0x2Du8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= n {
+        return .None
+    }
+    let .Some(mag) = parse_ascii_u64(b[start..n]) else { return .None }
+    if neg {
+        if mag > 2147483648u64 {
+            return .None
+        }
+        if mag == 2147483648u64 {
+            return .Some(-2147483648i32)
+        }
+        .Some(-(mag.to_i32()))
+    } else {
+        if mag > 2147483647u64 {
+            return .None
+        }
+        .Some(mag.to_i32())
+    }
+}
+
+/// Parse a TCP/UDP port number (`1..=65535`) from ASCII bytes (0 heap allocs).
+@inline
+pub fn parse_port_u16(b: [u8]) -> Option<u16> {
+    let .Some(v) = parse_ascii_u64(b) else { return .None }
+    if v == 0u64 || v > 65535u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+/// Parse an HTTP status code (`100..=599`) from ASCII bytes (0 heap allocs).
+@inline
+pub fn parse_http_status(b: [u8]) -> Option<u16> {
+    let .Some(v) = parse_ascii_u64(b) else { return .None }
+    if v < 100u64 || v > 599u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+/// Validate a dotted-quad IPv4 literal (`a.b.c.d`, each octet `0..=255`).
+pub fn is_valid_ipv4(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n < 7u64 || n > 15u64 {
+        return false
+    }
+    let parts: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && b[i] != 0x2Eu8 {
+            i += 1u64
+        }
+        let seg_len: u64 = i - start
+        if seg_len == 0u64 || seg_len > 3u64 {
+            return false
+        }
+        let .Some(val) = parse_ascii_u64(b[start..i]) else { return false }
+        if val > 255u64 {
+            return false
+        }
+        parts += 1u64
+        if i < n {
+            // Skip '.'
+            i += 1u64
+            if i == n {
+                return false
+            }
+        }
+    }
+    parts == 4u64
+}

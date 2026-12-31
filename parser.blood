@@ -1,0 +1,142 @@
+/// Full nested-block Nginx configuration (`nginx.conf`) parser with defensive
+/// limits (`NginxLimits`) and strict UTF-8 validation.
+namespace nginx_config
+
+/// Parse an Nginx configuration from a UTF-8 `str` using default limits.
+pub fn parse(text: str) -> NginxConfig fails { NginxError } {
+    parse_with_limits(text, NginxLimits.default())?
+}
+
+/// Parse an Nginx configuration from a raw UTF-8 byte slice using default limits.
+pub fn parse_bytes(data: [u8]) -> NginxConfig fails { NginxError } {
+    parse_with_limits(data, NginxLimits.default())?
+}
+
+/// Parse an Nginx configuration from a raw byte slice with explicit defensive [[NginxLimits]].
+pub fn parse_with_limits(data: [u8], limits: NginxLimits) -> NginxConfig fails { NginxError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: 0u64 },
+    }
+    let it: NginxTokenIter = NginxTokenIter.new()
+    let total_dirs: u64 = 0u64
+    let dirs: Vec<Directive> = parse_block_items(mut it, data, limits, 0u64, false, Span.zero(), mut total_dirs)?
+    NginxConfig { directives: move dirs }
+}
+
+/// Map a value [[TokenKind]] to its [[ArgKind]].
+@inline(always)
+priv fn token_kind_to_arg_kind(kind: TokenKind) -> ArgKind {
+    match kind {
+        .SingleQuoted => .SingleQuoted,
+        .DoubleQuoted => .DoubleQuoted,
+        _ => .Bare,
+    }
+}
+
+/// Parse directives inside either the top-level document (`in_block == false`)
+/// or a `{ ... }` block (`in_block == true`, closed by `}`).
+priv fn parse_block_items(
+    mut it: NginxTokenIter,
+    data: [u8],
+    limits: NginxLimits,
+    depth: u64,
+    in_block: bool,
+    open_span: Span,
+    mut total_dirs: u64,
+) -> Vec<Directive> fails { NginxError } {
+    let out: Vec<Directive> = []
+
+    loop {
+        let opt_tok: Option<Token> = it.next(data)?
+        let .Some(first) = opt_tok else {
+            if in_block {
+                fail NginxError.UnclosedBlock { span: open_span }
+            }
+            return out
+        }
+
+        match first.kind {
+            .RBrace => {
+                if !in_block {
+                    fail NginxError.UnexpectedBlockEnd { span: first.span }
+                }
+                return out
+            }
+            .LBrace | .Semicolon | .Comment => {
+                fail NginxError.UnexpectedToken { span: first.span }
+            }
+            .Word | .SingleQuoted | .DoubleQuoted => {
+                if total_dirs >= limits.max_directives {
+                    fail NginxError.MaxDirectivesExceeded {
+                        max_directives: limits.max_directives,
+                        span: first.span,
+                    }
+                }
+                total_dirs += 1u64
+
+                let name: str = decode_token_str(first, data)?
+                let args: Vec<Arg> = []
+                let block_opt: Option<Vec<Directive>> = .None
+
+                loop {
+                    let next_opt: Option<Token> = it.next(data)?
+                    let .Some(tok) = next_opt else {
+                        fail NginxError.MissingTerminator { span: first.span }
+                    }
+
+                    match tok.kind {
+                        .Semicolon => {
+                            break
+                        }
+                        .LBrace => {
+                            if depth >= limits.max_depth {
+                                fail NginxError.MaxDepthExceeded {
+                                    max_depth: limits.max_depth,
+                                    span: tok.span,
+                                }
+                            }
+                            let children: Vec<Directive> = parse_block_items(
+                                mut it,
+                                data,
+                                limits,
+                                depth + 1u64,
+                                true,
+                                first.span,
+                                mut total_dirs,
+                            )?
+                            block_opt = .Some(move children)
+                            break
+                        }
+                        .RBrace => {
+                            fail NginxError.MissingTerminator { span: tok.span }
+                        }
+                        .Word | .SingleQuoted | .DoubleQuoted => {
+                            if args.len() >= limits.max_args_per_directive {
+                                fail NginxError.MaxArgsExceeded {
+                                    max_args: limits.max_args_per_directive,
+                                    span: tok.span,
+                                }
+                            }
+                            let aval: str = decode_token_str(tok, data)?
+                            args.push(Arg {
+                                kind: token_kind_to_arg_kind(tok.kind),
+                                value: move aval,
+                                span: tok.span,
+                            })
+                        }
+                        .Comment => {
+                            fail NginxError.UnexpectedToken { span: tok.span }
+                        }
+                    }
+                }
+
+                out.push(Directive {
+                    name: move name,
+                    args: move args,
+                    block: move block_opt,
+                    span: first.span,
+                })
+            }
+        }
+    }
+}

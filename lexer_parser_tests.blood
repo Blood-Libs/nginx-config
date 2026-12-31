@@ -1,0 +1,405 @@
+/// Lexer, parser, variable interpolation, upstream parity cases, and syntax
+/// error tests for `nginx_config`.
+namespace nginx_config
+
+test "lexer_basic_tokens_comments_and_spans" {
+    let src: str = "# top comment\nworker_processes auto;\nhttp {\n    listen 80; # inline\n}\n"
+    let it: NginxTokenIter = NginxTokenIter.new()
+    let kinds: Vec<TokenKind> = []
+    let lines: Vec<u64> = []
+    loop {
+        let .Some(tok) = it.next(src)? else { break }
+        kinds.push(tok.kind)
+        lines.push(tok.span.line)
+    }
+    assert kinds.len() == 9u64
+    assert kinds[0u64] == .Word
+    assert kinds[1u64] == .Word
+    assert kinds[2u64] == .Semicolon
+    assert kinds[3u64] == .Word
+    assert kinds[4u64] == .LBrace
+    assert kinds[5u64] == .Word
+    assert kinds[6u64] == .Word
+    assert kinds[7u64] == .Semicolon
+    assert kinds[8u64] == .RBrace
+    assert lines[0u64] == 2u64
+    assert lines[3u64] == 3u64
+    assert lines[5u64] == 4u64
+    assert lines[8u64] == 5u64
+
+    // With comments emitted
+    let cit: NginxTokenIter = NginxTokenIter.with_comments()
+    let comment_count: u64 = 0u64
+    loop {
+        let .Some(tok) = cit.next(src)? else { break }
+        if tok.kind == .Comment {
+            comment_count += 1u64
+        }
+    }
+    assert comment_count == 2u64
+}
+
+test "lexer_utf8_bom_and_crlf" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(0xEFu8)
+    buf.push_byte(0xBBu8)
+    buf.push_byte(0xBFu8)
+    buf.push_str("daemon off;\r\nworker_processes 4;\r\n")
+    let cfg: NginxConfig = parse_bytes(buf.view_of())?
+    assert cfg.directives.len() == 2u64
+    assert cfg.directives[0u64].name == "daemon"
+    assert cfg.directives[0u64].args[0u64].value == "off"
+    assert cfg.directives[1u64].name == "worker_processes"
+    assert cfg.directives[1u64].args[0u64].value == "4"
+    assert cfg.directives[1u64].span.line == 2u64
+}
+
+test "lexer_quotes_escapes_and_regex_preservation" {
+    let src: str = """
+add_header X-Msg "hello \\"world\\"\\nline2\\t\\\\end";
+add_header X-Single 'it\\'s\\tok';
+add_header X-Empty "";
+add_header X-Empty-Single '';
+add_header X-Regex "^/api/v\\d+/items$$";
+"""
+    let cfg: NginxConfig = parse(src)?
+    assert cfg.directives.len() == 5u64
+    assert cfg.directives[0u64].args[1u64].kind == .DoubleQuoted
+    assert cfg.directives[0u64].args[1u64].value == "hello \"world\"\nline2\t\\end"
+    assert cfg.directives[1u64].args[1u64].kind == .SingleQuoted
+    assert cfg.directives[1u64].args[1u64].value == "it's\tok"
+    assert cfg.directives[2u64].args[1u64].value == ""
+    assert cfg.directives[3u64].args[1u64].value == ""
+    assert cfg.directives[4u64].args[1u64].value == "^/api/v\\d+/items$$"
+}
+
+test "lexer_braced_variables_do_not_split_word" {
+    let src: str = "proxy_pass http://$${env}api.example.test/$${version}/$$uri;\n"
+    let cfg: NginxConfig = parse(src)?
+    assert cfg.directives.len() == 1u64
+    let d: view Directive = cfg.directives[0u64]
+    assert d.name == "proxy_pass"
+    assert d.args.len() == 1u64
+    assert d.args[0u64].kind == .Bare
+    assert d.args[0u64].value == "http://$${env}api.example.test/$${version}/$$uri"
+}
+
+test "arg_variables_parts_and_securemap_substitution" {
+    let a: Arg = Arg.bare("https://$${tenant_env}api.example.test/$$request_uri?k=$$arg_k")
+    assert a.has_variables()
+    let vars: Vec<str> = a.variables()
+    assert vars.len() == 3u64
+    assert vars[0u64] == "tenant_env"
+    assert vars[1u64] == "request_uri"
+    assert vars[2u64] == "arg_k"
+
+    let parts: Vec<VarPart> = a.parts()
+    assert parts.len() == 6u64
+    assert parts[0u64] == .Literal { text: "https://" }
+    assert parts[1u64] == .Variable { name: "tenant_env", braced: true }
+    assert parts[2u64] == .Literal { text: "api.example.test/" }
+    assert parts[3u64] == .Variable { name: "request_uri", braced: false }
+    assert parts[4u64] == .Literal { text: "?k=" }
+    assert parts[5u64] == .Variable { name: "arg_k", braced: false }
+
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8])
+    let env_map: std.SecureMap<str, str> = std.SecureMap.with_key(key)
+    env_map.insert("tenant_env", "prod-")
+    env_map.insert("request_uri", "v2/health")
+    let rendered: str = a.substitute(env_map)
+    assert rendered == "https://prod-api.example.test/v2/health?k=$$arg_k"
+
+    // Plain argument has no variables
+    let plain: Arg = Arg.bare("/var/www/html")
+    assert !plain.has_variables()
+    assert plain.variables().is_empty()
+}
+
+test "parser_all_standard_nginx_block_types" {
+    let src: str = """
+worker_processes auto;
+
+events {
+    worker_connections 4096;
+    multi_accept on;
+}
+
+stream {
+    upstream tcp_db {
+        server 10.0.1.10:5432 max_fails=3 fail_timeout=15s;
+    }
+    server {
+        listen 5432;
+        proxy_pass tcp_db;
+    }
+}
+
+http {
+    types {
+        text/html html htm;
+        application/json json;
+    }
+
+    geo $$remote_addr $$geo_tier {
+        default standard;
+        10.0.0.0/8 internal;
+    }
+
+    map $$host $$backend_pool {
+        hostnames;
+        default pool_default;
+        *.api.example.test pool_api;
+    }
+
+    upstream pool_api {
+        server 10.0.2.10:8080 weight=5 max_fails=3 fail_timeout=30s;
+        server 10.0.2.11:8080 backup;
+        keepalive 32;
+    }
+
+    server {
+        listen 80;
+        listen 443 ssl http2;
+        server_name api.example.test;
+
+        location = /healthz {
+            return 200 "ok";
+        }
+
+        location ^~ /static/ {
+            root /var/www/site;
+            expires 30d;
+        }
+
+        location ~* \\.(png|jpg|webp)$$ {
+            access_log off;
+        }
+
+        location / {
+            if ($$request_method = OPTIONS) {
+                return 204;
+            }
+            limit_except GET POST {
+                deny all;
+            }
+            proxy_pass http://pool_api;
+        }
+    }
+}
+"""
+    let cfg: NginxConfig = parse(src)?
+    assert cfg.directives.len() == 4u64
+    assert cfg.directives[0u64].name == "worker_processes"
+    assert cfg.directives[1u64].name == "events"
+    assert cfg.directives[2u64].name == "stream"
+    assert cfg.directives[3u64].name == "http"
+    assert cfg.total_blocks() == 16u64
+    assert find_upstreams(cfg).len() == 2u64
+    assert find_servers(cfg).len() == 2u64
+    assert find_locations(cfg).len() == 4u64
+}
+
+test "parser_upstream_parity_proxy_gzip_headers_rewrite_return" {
+    let src: str = """
+http {
+    gzip on;
+    gzip_static always;
+    gzip_proxied expired no-cache no-store private auth;
+    default_type application/octet-stream;
+    server_tokens off;
+    etag on;
+    keepalive_timeout 65s 60s;
+    client_max_body_size 32m;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+    set_real_ip_from 10.0.0.0/8;
+    include /etc/nginx/conf.d/shared.conf;
+
+    server {
+        listen 443 default_server ssl http2 reuseport;
+        listen [::]:443 ssl http2;
+        server_name app.example.test *.app.example.test;
+        ssl_certificate /etc/nginx/certs/app/fullchain.pem;
+        ssl_certificate_key /etc/nginx/certs/app/privkey.pem;
+        access_log /var/log/nginx/app.log main buffer=32k flush=5s;
+        error_log /var/log/nginx/app-err.log warn;
+        error_page 404 /404.html;
+        error_page 500 502 503 504 =502 /50x.html;
+
+        location / {
+            set $$upstream_key "v1";
+            rewrite ^/old/(.*)$$ /new/$$1 permanent;
+            try_files $$uri $$uri/ @fallback;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            proxy_pass http://127.0.0.1:9000;
+            proxy_http_version 1.1;
+            proxy_set_header Host $$host;
+            proxy_set_header X-Real-IP $$remote_addr;
+            proxy_buffering on;
+            proxy_intercept_errors on;
+            proxy_next_upstream error timeout http_502 http_503;
+            proxy_cache edge;
+            proxy_cache_valid 200 302 10m;
+        }
+
+        location @fallback {
+            internal;
+            empty_gif;
+        }
+    }
+}
+"""
+    let cfg: NginxConfig = parse(src)?
+    let issues: Vec<ValidationIssue> = validate_config(cfg)
+    assert issues.is_empty()
+    assert cfg.find_directives("proxy_set_header").len() == 2u64
+    assert cfg.find_directives("error_page").len() == 2u64
+    assert cfg.find_directives("internal").len() == 1u64
+    assert cfg.find_directives("empty_gif").len() == 1u64
+}
+
+test "parser_empty_document_and_empty_blocks" {
+    let empty_cfg: NginxConfig = parse("")?
+    assert empty_cfg.directives.is_empty()
+    assert empty_cfg.total_directives() == 0u64
+    assert empty_cfg.total_blocks() == 0u64
+
+    let only_comments: NginxConfig = parse("# comment 1\n   # comment 2\n")?
+    assert only_comments.directives.is_empty()
+
+    let empty_blocks: NginxConfig = parse("events {} http { server {} }")?
+    assert empty_blocks.directives.len() == 2u64
+    assert empty_blocks.total_blocks() == 3u64
+    assert empty_blocks.total_directives() == 3u64
+}
+
+test "error_missing_semicolon_at_eof_and_before_rbrace" {
+    let r1: Result<NginxConfig, NginxError> = try parse("worker_processes auto")
+    assert r1 is .Err(.MissingTerminator { .. })
+
+    let r2: Result<NginxConfig, NginxError> = try parse("http { gzip on }")
+    assert r2 is .Err(.MissingTerminator { .. })
+}
+
+test "error_unbalanced_braces" {
+    let r1: Result<NginxConfig, NginxError> = try parse("http { server { listen 80; }")
+    assert r1 is .Err(.UnclosedBlock { .. })
+
+    let r2: Result<NginxConfig, NginxError> = try parse("worker_processes 1; }")
+    assert r2 is .Err(.UnexpectedBlockEnd { .. })
+
+    let r3: Result<NginxConfig, NginxError> = try parse("}")
+    assert r3 is .Err(.UnexpectedBlockEnd { .. })
+}
+
+test "error_unexpected_leading_semicolon_or_lbrace" {
+    let r1: Result<NginxConfig, NginxError> = try parse(";")
+    assert r1 is .Err(.UnexpectedToken { .. })
+
+    let r2: Result<NginxConfig, NginxError> = try parse("{ listen 80; }")
+    assert r2 is .Err(.UnexpectedToken { .. })
+
+    let r3: Result<NginxConfig, NginxError> = try parse("http { ; }")
+    assert r3 is .Err(.UnexpectedToken { .. })
+}
+
+test "error_unterminated_strings_and_var_braces" {
+    let r1: Result<NginxConfig, NginxError> = try parse("add_header X-A \"unterminated;")
+    assert r1 is .Err(.UnterminatedString { quote: 0x22u8, .. })
+
+    let r2: Result<NginxConfig, NginxError> = try parse("add_header X-A 'unterminated")
+    assert r2 is .Err(.UnterminatedString { quote: 0x27u8, .. })
+
+    let r3: Result<NginxConfig, NginxError> = try parse("proxy_pass http://$${unclosed;")
+    assert r3 is .Err(.UnterminatedVarBrace { .. })
+
+    // Escaped quote does not close string
+    let r4: Result<NginxConfig, NginxError> = try parse("add_header X-A \"ends with \\\"")
+    assert r4 is .Err(.UnterminatedString { .. })
+}
+
+test "error_invalid_utf8_rejected" {
+    let bad: [u8; 4] = [0xFFu8, 0xFEu8, 0x3Bu8, 0x0Au8]
+    let r1: Result<NginxConfig, NginxError> = try parse_bytes(bad)
+    assert r1 is .Err(.InvalidUtf8 { .. })
+
+    let r2: Result<NginxSummary, NginxError> = try scan_nginx_summary(bad)
+    assert r2 is .Err(.InvalidUtf8 { .. })
+}
+
+test "error_defensive_limits_depth_directives_and_args" {
+    let tight_depth: NginxLimits = NginxLimits { max_depth: 2u64, max_directives: 100u64, max_args_per_directive: 16u64 }
+    let r1: Result<NginxConfig, NginxError> = try parse_with_limits("a { b { c { d; } } }", tight_depth)
+    assert r1 is .Err(.MaxDepthExceeded { max_depth: 2u64, .. })
+
+    // Depth == 2 succeeds
+    let ok1: NginxConfig = parse_with_limits("a { b { d; } }", tight_depth)?
+    assert ok1.total_blocks() == 2u64
+
+    let tight_dirs: NginxLimits = NginxLimits { max_depth: 16u64, max_directives: 2u64, max_args_per_directive: 16u64 }
+    let r2: Result<NginxConfig, NginxError> = try parse_with_limits("a 1; b 2; c 3;", tight_dirs)
+    assert r2 is .Err(.MaxDirectivesExceeded { max_directives: 2u64, .. })
+
+    let tight_args: NginxLimits = NginxLimits { max_depth: 16u64, max_directives: 100u64, max_args_per_directive: 2u64 }
+    let r3: Result<NginxConfig, NginxError> = try parse_with_limits("server_name a b c;", tight_args)
+    assert r3 is .Err(.MaxArgsExceeded { max_args: 2u64, .. })
+}
+
+test "error_describe_covers_diagnostics" {
+    let e1: NginxError = .UnterminatedString { quote: 0x22u8, span: Span.new(10u64, 20u64, 3u64, 5u64) }
+    assert e1.describe().contains("3:5")
+    assert e1.describe().contains("double-quoted")
+
+    let e2: NginxError = .MaxDepthExceeded { max_depth: 64u64, span: Span.new(0u64, 1u64, 7u64, 2u64) }
+    assert e2.describe().contains("64")
+    assert e2.describe().contains("7:2")
+
+    let e3: NginxError = .InvalidUtf8 { offset: 42u64 }
+    assert e3.describe().contains("42")
+}
+
+test "lexer_peek_does_not_advance_cursor" {
+    let src: str = "listen 80;"
+    let it: NginxTokenIter = NginxTokenIter.new()
+    let p1: Option<Token> = it.peek(src)?
+    let p2: Option<Token> = it.peek(src)?
+    let n1: Option<Token> = it.next(src)?
+    assert p1 == p2
+    assert p1 == n1
+    assert it.position() == 6u64
+}
+
+test "lexer_multiline_quoted_string_updates_line_and_col" {
+    let src: str = "add_header X-Multi \"line1\nline2\nline3\";\nlisten 80;\n"
+    let cfg: NginxConfig = parse(src)?
+    assert cfg.directives.len() == 2u64
+    assert cfg.directives[0u64].args[1u64].value == "line1\nline2\nline3"
+    assert cfg.directives[1u64].name == "listen"
+    assert cfg.directives[1u64].span.line == 4u64
+    assert cfg.directives[1u64].span.col == 1u64
+}
+
+test "stream_error_parity_with_parser" {
+    let cases: Vec<str> = [
+        "worker_processes auto",
+        "http { server { listen 80; }",
+        "worker_processes 1; }",
+        ";",
+        "{ listen 80; }",
+        "add_header X-A \"unterminated;",
+        "proxy_pass http://$${unclosed;",
+    ]
+    let checked: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let s: view str = cases[i]
+        let rp: Result<NginxConfig, NginxError> = try parse(s)
+        let rs: Result<NginxSummary, NginxError> = try scan_nginx_summary(s)
+        assert rp.is_err()
+        assert rs.is_err()
+        checked += 1u64
+        i += 1u64
+    }
+    assert checked == 7u64
+}
+

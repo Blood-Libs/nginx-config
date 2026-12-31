@@ -1,0 +1,374 @@
+/// Semantic extractors (`ListenSpec`, `LocationSpec`, `UpstreamServer`,
+/// `HttpStatusReturn`, `find_servers`, `find_locations`, `find_upstreams`,
+/// `validate_config`) and canonical `NginxFormatter` round-trip tests.
+namespace nginx_config
+
+test "semantic_listen_spec_all_address_kinds_and_flags" {
+    let cfg: NginxConfig = parse("""
+listen 80;
+listen *:8080 default_server reuseport;
+listen 127.0.0.1:8443 ssl http2 backlog=512 deferred bind;
+listen [::]:443 ssl http2 ipv6only=on;
+listen [::1];
+listen 10.0.0.5;
+listen unix:/run/nginx.sock proxy_protocol;
+listen 443 quic;
+""")?
+
+    let l0: ListenSpec = parse_listen_spec(cfg.directives[0u64])?
+    assert l0.addr_kind == .PortOnly && l0.port == .Some(80u16) && !l0.ssl
+
+    let l1: ListenSpec = parse_listen_spec(cfg.directives[1u64])?
+    assert l1.addr_kind == .StarPort && l1.port == .Some(8080u16) && l1.default_server && l1.reuseport
+
+    let l2: ListenSpec = parse_listen_spec(cfg.directives[2u64])?
+    assert l2.addr_kind == .Ipv4 && l2.port == .Some(8443u16) && l2.ssl && l2.http2
+    assert l2.backlog == .Some(512i32) && l2.deferred && l2.bind
+
+    let l3: ListenSpec = parse_listen_spec(cfg.directives[3u64])?
+    assert l3.addr_kind == .Ipv6 && l3.port == .Some(443u16) && l3.ipv6only == .Some(true)
+
+    let l4: ListenSpec = parse_listen_spec(cfg.directives[4u64])?
+    assert l4.addr_kind == .Ipv6 && l4.port == .None
+
+    let l5: ListenSpec = parse_listen_spec(cfg.directives[5u64])?
+    assert l5.addr_kind == .Ipv4 && l5.port == .None
+
+    let l6: ListenSpec = parse_listen_spec(cfg.directives[6u64])?
+    assert l6.addr_kind == .Unix && l6.port == .None && l6.proxy_protocol
+
+    let l7: ListenSpec = parse_listen_spec(cfg.directives[7u64])?
+    assert l7.addr_kind == .PortOnly && l7.http3
+}
+
+test "semantic_listen_spec_rejects_invalid" {
+    let bad1: NginxConfig = parse("listen 99999;")?
+    assert (try parse_listen_spec(bad1.directives[0u64])) is .Err(.InvalidListen { .. })
+
+    let bad2: NginxConfig = parse("listen 80 bogus_flag;")?
+    assert (try parse_listen_spec(bad2.directives[0u64])) is .Err(.InvalidListen { .. })
+
+    let bad3: NginxConfig = parse("listen unix:;")?
+    assert (try parse_listen_spec(bad3.directives[0u64])) is .Err(.InvalidListen { .. })
+
+    let bad4: NginxConfig = parse("listen [::1:443;")?
+    assert (try parse_listen_spec(bad4.directives[0u64])) is .Err(.InvalidListen { .. })
+}
+
+test "semantic_location_spec_all_six_modifiers" {
+    let cfg: NginxConfig = parse("""
+location = /healthz {}
+location /api/ {}
+location ^~ /static/ {}
+location ~ ^/v[0-9]+/ {}
+location ~* \\.(css|js)$$ {}
+location @fallback {}
+""")?
+
+    let s0: LocationSpec = parse_location_spec(cfg.directives[0u64])?
+    assert s0.modifier == .Exact && s0.pattern == "/healthz"
+
+    let s1: LocationSpec = parse_location_spec(cfg.directives[1u64])?
+    assert s1.modifier == .Prefix && s1.pattern == "/api/"
+
+    let s2: LocationSpec = parse_location_spec(cfg.directives[2u64])?
+    assert s2.modifier == .PreferentialPrefix && s2.pattern == "/static/"
+
+    let s3: LocationSpec = parse_location_spec(cfg.directives[3u64])?
+    assert s3.modifier == .RegexCaseSensitive && s3.pattern == "^/v[0-9]+/"
+
+    let s4: LocationSpec = parse_location_spec(cfg.directives[4u64])?
+    assert s4.modifier == .RegexCaseInsensitive && s4.pattern == "\\.(css|js)$$"
+
+    let s5: LocationSpec = parse_location_spec(cfg.directives[5u64])?
+    assert s5.modifier == .Named && s5.pattern == "@fallback"
+
+    // Invalid location modifier or non-block
+    let bad: NginxConfig = parse("location !! /bad {} location /no-block;")?
+    assert (try parse_location_spec(bad.directives[0u64])) is .Err(.InvalidLocation { .. })
+    assert (try parse_location_spec(bad.directives[1u64])) is .Err(.InvalidLocation { .. })
+}
+
+test "semantic_upstream_server_and_find_upstreams" {
+    let cfg: NginxConfig = parse("""
+http {
+    upstream app_pool {
+        server 10.0.1.10:8080 weight=5 max_fails=3 fail_timeout=20s max_conns=200;
+        server 10.0.1.11:8080 backup resolve;
+        server 10.0.1.12:8080 down;
+        keepalive 64;
+    }
+}
+""")?
+    let ups: Vec<UpstreamBlock> = find_upstreams(cfg)
+    assert ups.len() == 1u64
+    let u: view UpstreamBlock = ups[0u64]
+    assert u.name == "app_pool"
+    assert u.keepalive == .Some(64u32)
+    assert u.servers.len() == 3u64
+    assert u.servers[0u64].address == "10.0.1.10:8080"
+    assert u.servers[0u64].weight == .Some(5u32)
+    assert u.servers[0u64].max_fails == .Some(3u32)
+    assert u.servers[0u64].fail_timeout == .Some("20s")
+    assert u.servers[0u64].max_conns == .Some(200u32)
+    assert u.servers[1u64].backup && u.servers[1u64].resolve
+    assert u.servers[2u64].down
+
+    let bad: NginxConfig = parse("server 10.0.1.10:8080 weight=0;")?
+    assert (try parse_upstream_server(bad.directives[0u64])) is .Err(.InvalidUpstreamServer { .. })
+}
+
+test "semantic_http_status_return_variants" {
+    let cfg: NginxConfig = parse("""
+return 200 "healthy";
+return 301 https://api.example.test$$request_uri;
+return 404;
+return https://example.test/moved;
+return $$scheme://example.test/;
+""")?
+    let r0: HttpStatusReturn = parse_http_return(cfg.directives[0u64])?
+    assert r0.code == .Some(200u16) && r0.body_or_url == .Some("healthy") && !r0.is_redirect
+
+    let r1: HttpStatusReturn = parse_http_return(cfg.directives[1u64])?
+    assert r1.code == .Some(301u16) && r1.is_redirect
+
+    let r2: HttpStatusReturn = parse_http_return(cfg.directives[2u64])?
+    assert r2.code == .Some(404u16) && r2.body_or_url == .None && !r2.is_redirect
+
+    let r3: HttpStatusReturn = parse_http_return(cfg.directives[3u64])?
+    assert r3.code == .None && r3.is_redirect
+
+    let r4: HttpStatusReturn = parse_http_return(cfg.directives[4u64])?
+    assert r4.code == .None && r4.is_redirect
+
+    let bad: NginxConfig = parse("return 999; return not_a_url;")?
+    assert (try parse_http_return(bad.directives[0u64])) is .Err(.InvalidReturn { .. })
+    assert (try parse_http_return(bad.directives[1u64])) is .Err(.InvalidReturn { .. })
+}
+
+test "semantic_find_servers_and_find_locations" {
+    let cfg: NginxConfig = parse("""
+http {
+    server {
+        listen 80;
+        listen 443 ssl http2;
+        server_name alpha.example.test www.alpha.example.test;
+        root /var/www/alpha;
+        location / {
+            proxy_pass http://alpha_backend;
+        }
+        location ^~ /assets/ {
+            alias /var/www/shared/assets/;
+        }
+    }
+    server {
+        listen 8080;
+        server_name beta.example.test;
+        location = /status {
+            root /var/www/beta;
+        }
+    }
+}
+""")?
+    let srvs: Vec<ServerBlock> = find_servers(cfg)
+    assert srvs.len() == 2u64
+    assert srvs[0u64].listens.len() == 2u64
+    assert srvs[0u64].server_names.len() == 2u64
+    assert srvs[0u64].server_names[0u64] == "alpha.example.test"
+    assert srvs[0u64].root == .Some("/var/www/alpha")
+    assert srvs[0u64].locations.len() == 2u64
+
+    let locs: Vec<LocationBlock> = find_locations(cfg)
+    assert locs.len() == 3u64
+    assert locs[0u64].proxy_pass == .Some("http://alpha_backend")
+    assert locs[1u64].alias == .Some("/var/www/shared/assets/")
+    assert locs[2u64].root == .Some("/var/www/beta")
+}
+
+test "validate_config_reports_errors_and_warnings" {
+    let bad_cfg: NginxConfig = parse("""
+http extra_arg {
+    upstream empty_pool {}
+    map $$host bad_target {
+        default 1;
+    }
+    server {
+        listen invalid_port;
+        set badvar 123;
+        add_header X-A 1 wrong_flag;
+        rewrite ^/a /b bogus;
+        gzip maybe;
+        return 777;
+        location / {
+            if missing_parens {
+                proxy_pass;
+            }
+        }
+    }
+}
+""")?
+    let issues: Vec<ValidationIssue> = validate_config(bad_cfg)
+    assert issues.len() == 11u64
+
+    let err_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < issues.len() {
+        if issues[i].severity == .Error {
+            err_count += 1u64
+        } else {
+            warn_count += 1u64
+        }
+        i += 1u64
+    }
+    assert err_count == 10u64
+    assert warn_count == 1u64
+}
+
+test "formatter_canonical_indentation_styles" {
+    let src: str = "worker_processes auto;http{server{listen 80;location /{proxy_pass http://127.0.0.1:8080;}}}"
+    let default_fmt: str = format_source(src)?
+    let expected_default: str = "worker_processes auto;\n\nhttp {\n    server {\n        listen 80;\n\n        location / {\n            proxy_pass http://127.0.0.1:8080;\n        }\n    }\n}\n"
+    assert default_fmt == expected_default
+
+    let compact_fmt: str = format_source_with(src, FormatOptions.compact())?
+    let expected_compact: str = "worker_processes auto;\nhttp {\n  server {\n    listen 80;\n    location / {\n      proxy_pass http://127.0.0.1:8080;\n    }\n  }\n}\n"
+    assert compact_fmt == expected_compact
+
+    let tab_opts: FormatOptions = FormatOptions {
+        indent_width: 4u64,
+        use_tabs: true,
+        blank_line_before_blocks: false,
+        trailing_newline: false,
+    }
+    let tab_fmt: str = format_source_with("http { gzip on; }", tab_opts)?
+    assert tab_fmt == "http {\n\tgzip on;\n}"
+}
+
+test "formatter_auto_quoting_and_escape_roundtrip" {
+    let d1: Directive = Directive.simple("add_header", [
+        Arg.bare("X-Policy"),
+        Arg.bare("max-age=31536000; includeSubDomains"),
+        Arg.bare("always"),
+    ])
+    let d2: Directive = Directive.simple("add_header", [
+        Arg.bare("X-Esc"),
+        Arg.double_quoted("a \"quote\"\nb\\c\td"),
+    ])
+    let d3: Directive = Directive.simple("add_header", [
+        Arg.bare("X-Single"),
+        Arg.single_quoted("simple value"),
+    ])
+    let d4: Directive = Directive.simple("default", [Arg.bare("")])
+    let d5: Directive = Directive.simple("proxy_pass", [Arg.bare("http://$${env}api.example.test")])
+    let cfg: NginxConfig = NginxConfig { directives: [move d1, move d2, move d3, move d4, move d5] }
+
+    let text: str = format_config(cfg)
+    assert text.contains("\"max-age=31536000; includeSubDomains\"")
+    assert text.contains("\"a \\\"quote\\\"\\nb\\\\c\\td\"")
+    assert text.contains("'simple value'")
+    assert text.contains("default \"\";")
+    assert text.contains("proxy_pass http://$${env}api.example.test;")
+
+    let reparsed: NginxConfig = parse(text)?
+    assert reparsed.directives.len() == 5u64
+    assert reparsed.directives[0u64].args[1u64].value == "max-age=31536000; includeSubDomains"
+    assert reparsed.directives[1u64].args[1u64].value == "a \"quote\"\nb\\c\td"
+    assert reparsed.directives[2u64].args[1u64].value == "simple value"
+    assert reparsed.directives[3u64].args[0u64].value == ""
+    assert reparsed.directives[4u64].args[0u64].value == "http://$${env}api.example.test"
+
+    // Formatting idempotence
+    assert format_config(reparsed) == text
+}
+
+test "formatter_complex_config_roundtrip_and_idempotence" {
+    let src: str = """
+worker_processes auto;
+events { worker_connections 2048; }
+http {
+    map $$host $$tier {
+        hostnames;
+        default "free";
+        *.pro.example.test "pro";
+    }
+    upstream api_nodes {
+        server 10.1.0.1:8080 weight=3;
+        server 10.1.0.2:8080 backup;
+    }
+    server {
+        listen 443 ssl http2;
+        server_name api.example.test;
+        location = /healthz { return 200 "service ok"; }
+        location /api/ {
+            if ($$request_method = OPTIONS) { return 204; }
+            proxy_pass http://api_nodes;
+        }
+    }
+}
+"""
+    let ast1: NginxConfig = parse(src)?
+    let fmt1: str = format_config(ast1)
+    let ast2: NginxConfig = parse(fmt1)?
+    let fmt2: str = format_config(ast2)
+
+    assert fmt1 == fmt2
+    assert ast1.total_directives() == ast2.total_directives()
+    assert ast1.total_blocks() == ast2.total_blocks()
+    assert find_servers(ast1).len() == find_servers(ast2).len()
+    assert find_locations(ast1).len() == find_locations(ast2).len()
+    assert find_upstreams(ast1).len() == find_upstreams(ast2).len()
+}
+
+test "directive_builder_and_query_helpers" {
+    let child: Directive = Directive.simple("listen", [Arg.bare("80")])
+    let srv: Directive = Directive.with_block("server", [], [move child])
+    assert srv.is_block()
+    assert !srv.is_simple()
+    assert srv.arg_count() == 0u64
+    assert srv.arg_str(0u64) == .None
+    assert srv.total_count() == 2u64
+
+    let cfg: NginxConfig = NginxConfig { directives: [move srv] }
+    let listens: Vec<Directive> = cfg.find_directives("listen")
+    assert listens.len() == 1u64
+    assert listens[0u64].is_simple()
+    assert listens[0u64].arg_str(0u64) == .Some("80")
+    assert listens[0u64].arg_str(1u64) == .None
+}
+
+test "stream_summary_matches_ast_counts" {
+    let src: str = """
+worker_processes auto;
+http {
+    map $$host $$pool {
+        default pool_a;
+    }
+    upstream pool_a {
+        server 10.0.0.1:8080;
+    }
+    server {
+        listen 80;
+        location / {
+            if ($$http_x_debug = 1) {
+                return 200 "debug";
+            }
+            proxy_pass http://pool_a;
+        }
+        location = /ping {
+            return 200 "pong";
+        }
+    }
+}
+"""
+    let cfg: NginxConfig = parse(src)?
+    let sum: NginxSummary = scan_nginx_summary(src)?
+    assert sum.total_directives == cfg.total_directives()
+    assert sum.total_blocks == cfg.total_blocks()
+    assert sum.server_blocks == 1u64
+    assert sum.location_blocks == 2u64
+    assert sum.upstream_blocks == 1u64
+    assert sum.map_blocks == 1u64
+    assert sum.if_blocks == 1u64
+    assert sum.max_depth_seen == 4u64
+}

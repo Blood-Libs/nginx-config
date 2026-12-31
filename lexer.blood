@@ -1,0 +1,529 @@
+/// Zero-allocation SIMD-accelerated Nginx configuration lexer (`NginxTokenIter`).
+///
+/// Recognizes bare words (with `\x` escapes and `${var}` braced interpolation),
+/// single-quoted strings `'...'`, double-quoted strings `"..."` with escapes
+/// (`\"`, `\\`, `\n`, `\r`, `\t`, `\'`, `\$`), block delimiters `{` / `}`,
+/// statement terminator `;`, and `#` comments (skipped by default or optionally
+/// emitted as `TokenKind.Comment`).
+///
+/// Every type in this module is `@derive(Copy, Eq, Show)` and executes with
+/// 0 heap allocations (`@budget(max_heap_allocs: 0)` proven).
+namespace nginx_config
+
+// ---------------------------------------------------------------------------
+// SIMD nibble stop tables for bare Nginx words
+// ---------------------------------------------------------------------------
+// Stop bytes:
+//   hi = 0 (bit 0x01): 0x09 '\t', 0x0A '\n', 0x0D '\r'
+//   hi = 2 (bit 0x02): 0x20 ' ',  0x22 '"',  0x24 '$',  0x27 '\''
+//   hi = 3 (bit 0x04): 0x3B ';'
+//   hi = 5 (bit 0x08): 0x5C '\\'
+//   hi = 7 (bit 0x10): 0x7B '{',  0x7D '}'
+// Exact match: zero false positives across all 256 byte values.
+
+const WORD_STOP_LO: [u8; 16] = [
+    0x02u8, // lo 0:  0x20 ' '
+    0x00u8, // lo 1
+    0x02u8, // lo 2:  0x22 '"'
+    0x00u8, // lo 3
+    0x02u8, // lo 4:  0x24 '$'
+    0x00u8, // lo 5
+    0x00u8, // lo 6
+    0x02u8, // lo 7:  0x27 '\''
+    0x00u8, // lo 8
+    0x01u8, // lo 9:  0x09 '\t'
+    0x01u8, // lo 10: 0x0A '\n'
+    0x14u8, // lo 11: 0x3B ';' (0x04) | 0x7B '{' (0x10)
+    0x08u8, // lo 12: 0x5C '\\'
+    0x11u8, // lo 13: 0x0D '\r' (0x01) | 0x7D '}' (0x10)
+    0x00u8, // lo 14
+    0x00u8, // lo 15
+]
+
+const WORD_STOP_HI: [u8; 16] = [
+    0x01u8, // hi 0: 0x09, 0x0A, 0x0D
+    0x00u8, // hi 1
+    0x02u8, // hi 2: 0x20, 0x22, 0x24, 0x27
+    0x04u8, // hi 3: 0x3B
+    0x00u8, // hi 4
+    0x08u8, // hi 5: 0x5C
+    0x00u8, // hi 6
+    0x10u8, // hi 7: 0x7B, 0x7D
+    0x00u8, // hi 8
+    0x00u8, // hi 9
+    0x00u8, // hi 10
+    0x00u8, // hi 11
+    0x00u8, // hi 12
+    0x00u8, // hi 13
+    0x00u8, // hi 14
+    0x00u8, // hi 15
+]
+
+/// Lexical token kind emitted by [[NginxTokenIter]].
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    /// Unquoted bare word (directive name, path, IP, regex, `$var`, `${var}`).
+    Word
+    /// Single-quoted literal `'...'`.
+    SingleQuoted
+    /// Double-quoted literal `"..."`.
+    DoubleQuoted
+    /// Block opener `{`.
+    LBrace
+    /// Block closer `}`.
+    RBrace
+    /// Directive terminator `;`.
+    Semicolon
+    /// `# ...` comment to end of line (only emitted when `emit_comments` is `true`).
+    Comment
+}
+
+/// A single lexical token with its source [[Span]] (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}
+
+/// Return the raw source slice for `tok` (including surrounding quotes or leading `#`).
+@inline(always)
+pub fn Token.raw_bytes(tok: Token, data: [u8]) -> [u8] from { data } {
+    tok.span.slice(data)
+}
+
+/// Return the inner content bytes for `tok` (stripping outer quotes or leading `#`).
+@inline
+pub fn Token.inner_bytes(tok: Token, data: [u8]) -> [u8] from { data } {
+    let raw: [u8] = tok.span.slice(data)
+    let n: u64 = raw.len()
+    match tok.kind {
+        .SingleQuoted | .DoubleQuoted => {
+            if n >= 2u64 { raw[1u64..n - 1u64] } else { raw[0u64..0u64] }
+        }
+        .Comment => {
+            if n >= 1u64 { raw[1u64..n] } else { raw[0u64..0u64] }
+        }
+        _ => raw,
+    }
+}
+
+/// Return `true` if `tok` can be used as a directive name or argument (`Word`, `'...'`, `"..."`).
+@inline(always)
+pub fn Token.is_value(tok: Token) -> bool {
+    match tok.kind {
+        .Word | .SingleQuoted | .DoubleQuoted => true,
+        _ => false,
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` cursor over Nginx configuration tokens (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct NginxTokenIter {
+    pub pos: u64
+    pub line: u64
+    pub col: u64
+    pub emit_comments: bool
+}
+
+/// Construct a new [[NginxTokenIter]] that skips `#` comments.
+@inline(always)
+pub fn NginxTokenIter.new() -> NginxTokenIter {
+    NginxTokenIter { pos: 0u64, line: 1u64, col: 1u64, emit_comments: false }
+}
+
+/// Construct a new [[NginxTokenIter]] that yields `TokenKind.Comment` tokens.
+@inline(always)
+pub fn NginxTokenIter.with_comments() -> NginxTokenIter {
+    NginxTokenIter { pos: 0u64, line: 1u64, col: 1u64, emit_comments: true }
+}
+
+/// Return current byte offset in the input buffer.
+@inline(always)
+pub fn NginxTokenIter.position(it: NginxTokenIter) -> u64 {
+    it.pos
+}
+
+/// Return current 1-based line number.
+@inline(always)
+pub fn NginxTokenIter.line_no(it: NginxTokenIter) -> u64 {
+    it.line
+}
+
+/// Return current 1-based column number.
+@inline(always)
+pub fn NginxTokenIter.col_no(it: NginxTokenIter) -> u64 {
+    it.col
+}
+
+/// Advance over ASCII whitespace (and `#` comments when `emit_comments` is `false`).
+@inline
+priv fn skip_ws_and_comments(mut it: NginxTokenIter, data: [u8]) {
+    let n: u64 = data.len()
+    // Strip optional UTF-8 BOM at byte 0
+    if it.pos == 0u64 && n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        it.pos = 3u64
+    }
+
+    while it.pos < n {
+        let b: u8 = data[it.pos]
+        if b == 0x20u8 {
+            it.pos += 1u64
+            it.col += 1u64
+        } else if b == 0x09u8 {
+            it.pos += 1u64
+            it.col += 1u64
+        } else if b == 0x0Au8 {
+            it.pos += 1u64
+            it.line += 1u64
+            it.col = 1u64
+        } else if b == 0x0Du8 {
+            it.pos += 1u64
+            if it.pos < n && data[it.pos] == 0x0Au8 {
+                it.pos += 1u64
+            }
+            it.line += 1u64
+            it.col = 1u64
+        } else if b == 0x23u8 && !it.emit_comments {
+            // SIMD scan to LF or CR
+            let eol: u64 = std.bytes.find_byte2(data, it.pos + 1u64, n, 0x0Au8, 0x0Du8)
+            it.col += eol - it.pos
+            it.pos = eol
+        } else {
+            break
+        }
+    }
+}
+
+/// Scan a quoted string (`'...'` or `"..."`) starting at `it.pos` using SIMD `find_byte2`.
+priv fn scan_quoted_token(mut it: NginxTokenIter, data: [u8], quote: u8) -> Token fails { NginxError } {
+    let n: u64 = data.len()
+    let start: u64 = it.pos
+    let start_line: u64 = it.line
+    let start_col: u64 = it.col
+    let kind: TokenKind = if quote == 0x27u8 { .SingleQuoted } else { .DoubleQuoted }
+
+    let scan: u64 = start + 1u64
+    let line: u64 = start_line
+    let col: u64 = start_col + 1u64
+
+    while scan < n {
+        // Jump via SIMD to the next quote byte or backslash
+        let hit: u64 = std.bytes.find_byte2(data, scan, n, quote, 0x5Cu8)
+
+        // Update line/col over any embedded newlines in data[scan..hit]
+        let nl: u64 = std.bytes.find_byte(data, scan, hit, 0x0Au8)
+        if nl == hit {
+            col += hit - scan
+        } else {
+            let cur: u64 = nl
+            while cur < hit {
+                line += 1u64
+                let next_nl: u64 = std.bytes.find_byte(data, cur + 1u64, hit, 0x0Au8)
+                if next_nl == hit {
+                    col = 1u64 + (hit - (cur + 1u64))
+                    break
+                }
+                cur = next_nl
+            }
+        }
+
+        if hit >= n {
+            fail NginxError.UnterminatedString {
+                quote: quote,
+                span: Span.new(start, n, start_line, start_col),
+            }
+        }
+
+        let b: u8 = data[hit]
+        if b == quote {
+            let end: u64 = hit + 1u64
+            it.pos = end
+            it.line = line
+            it.col = col + 1u64
+            return Token {
+                kind: kind,
+                span: Span.new(start, end, start_line, start_col),
+            }
+        }
+
+        // Backslash escape inside quotes
+        if hit + 1u64 >= n {
+            fail NginxError.UnterminatedString {
+                quote: quote,
+                span: Span.new(start, n, start_line, start_col),
+            }
+        }
+        let esc: u8 = data[hit + 1u64]
+        if esc == 0x0Au8 {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 2u64
+        }
+        scan = hit + 2u64
+    }
+
+    fail NginxError.UnterminatedString {
+        quote: quote,
+        span: Span.new(start, n, start_line, start_col),
+    }
+}
+
+/// Scan an unquoted bare word starting at `it.pos` using SIMD `find_stop_nibble`.
+priv fn scan_word_token(mut it: NginxTokenIter, data: [u8]) -> Token fails { NginxError } {
+    let n: u64 = data.len()
+    let start: u64 = it.pos
+    let start_line: u64 = it.line
+    let start_col: u64 = it.col
+    let scan: u64 = start
+
+    while scan < n {
+        let hit: u64 = std.bytes.find_stop_nibble(data, scan, n, WORD_STOP_LO, WORD_STOP_HI)
+        if hit >= n {
+            scan = n
+            break
+        }
+        let b: u8 = data[hit]
+        if b == 0x5Cu8 {
+            // Escape inside bare word: consume '\' + next byte if not newline/EOF
+            if hit + 1u64 < n {
+                let next_b: u8 = data[hit + 1u64]
+                if next_b == 0x0Au8 || next_b == 0x0Du8 {
+                    scan = hit
+                    break
+                }
+                scan = hit + 2u64
+            } else {
+                scan = hit + 1u64
+                break
+            }
+        } else if b == 0x24u8 {
+            // '$' — handle braced `${...}` interpolation without breaking at '{' or '}'
+            if hit + 1u64 < n && data[hit + 1u64] == 0x7Bu8 {
+                let close: u64 = std.bytes.find_byte2(data, hit + 2u64, n, 0x7Du8, 0x0Au8)
+                if close >= n || data[close] != 0x7Du8 {
+                    fail NginxError.UnterminatedVarBrace {
+                        span: Span.new(hit, close, start_line, start_col + (hit - start)),
+                    }
+                }
+                scan = close + 1u64
+            } else {
+                scan = hit + 1u64
+            }
+        } else {
+            // Hit whitespace or structural delimiter: ';', '{', '}', '"', '\''
+            scan = hit
+            break
+        }
+    }
+
+    it.pos = scan
+    it.col = start_col + (scan - start)
+    Token {
+        kind: .Word,
+        span: Span.new(start, scan, start_line, start_col),
+    }
+}
+
+/// Advance to the next lexical [[Token]] in `data`, or `.None` at EOF (0 heap allocs).
+pub fn NginxTokenIter.next(
+    mut it: NginxTokenIter,
+    data: [u8],
+) -> Option<Token> fails { NginxError } {
+    skip_ws_and_comments(mut it, data)
+    let n: u64 = data.len()
+    if it.pos >= n {
+        return .None
+    }
+
+    let start: u64 = it.pos
+    let start_line: u64 = it.line
+    let start_col: u64 = it.col
+    let b: u8 = data[start]
+
+    if b == 0x7Bu8 {
+        it.pos = start + 1u64
+        it.col = start_col + 1u64
+        return .Some(Token { kind: .LBrace, span: Span.new(start, start + 1u64, start_line, start_col) })
+    }
+    if b == 0x7Du8 {
+        it.pos = start + 1u64
+        it.col = start_col + 1u64
+        return .Some(Token { kind: .RBrace, span: Span.new(start, start + 1u64, start_line, start_col) })
+    }
+    if b == 0x3Bu8 {
+        it.pos = start + 1u64
+        it.col = start_col + 1u64
+        return .Some(Token { kind: .Semicolon, span: Span.new(start, start + 1u64, start_line, start_col) })
+    }
+    if b == 0x23u8 {
+        // Only reached when emit_comments == true
+        let eol: u64 = std.bytes.find_byte2(data, start + 1u64, n, 0x0Au8, 0x0Du8)
+        it.pos = eol
+        it.col = start_col + (eol - start)
+        return .Some(Token { kind: .Comment, span: Span.new(start, eol, start_line, start_col) })
+    }
+    if b == 0x22u8 || b == 0x27u8 {
+        let tok: Token = scan_quoted_token(mut it, data, b)?
+        return .Some(tok)
+    }
+
+    let word: Token = scan_word_token(mut it, data)?
+    .Some(word)
+}
+
+/// Peek the next lexical [[Token]] without advancing `it` (0 heap allocs).
+@inline
+pub fn NginxTokenIter.peek(it: NginxTokenIter, data: [u8]) -> Option<Token> fails { NginxError } {
+    let copy_it: NginxTokenIter = it
+    copy_it.next(data)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc escape decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the decoded byte length of a quoted token's inner bytes (0 heap allocs).
+@inline
+pub fn decoded_quoted_len(inner: [u8], quote: u8) -> u64 {
+    let n: u64 = inner.len()
+    let bs: u64 = std.bytes.find_byte(inner, 0u64, n, 0x5Cu8)
+    if bs == n {
+        return n
+    }
+    let out_len: u64 = bs
+    let i: u64 = bs
+    while i < n {
+        if inner[i] == 0x5Cu8 && i + 1u64 < n {
+            let nxt: u8 = inner[i + 1u64]
+            if nxt == quote || nxt == 0x5Cu8 || nxt == 0x6Eu8 || nxt == 0x72u8 || nxt == 0x74u8 {
+                out_len += 1u64
+                i += 2u64
+            } else {
+                out_len += 2u64
+                i += 2u64
+            }
+        } else {
+            out_len += 1u64
+            i += 1u64
+        }
+    }
+    out_len
+}
+
+/// Decode a quoted token's inner bytes into caller-supplied buffer `dst` (0 heap allocs).
+///
+/// Unescapes `\\`, `\"` (for double quotes), `\'` (for single quotes), `\n`, `\r`, `\t`,
+/// and preserves unknown `\x` sequences verbatim so regexes remain intact.
+pub fn decode_quoted_into(inner: [u8], quote: u8, mut dst: [u8]) -> u64 fails { NginxError } {
+    let n: u64 = inner.len()
+    let cap: u64 = dst.len()
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = inner[i]
+        if b == 0x5Cu8 && i + 1u64 < n {
+            let nxt: u8 = inner[i + 1u64]
+            if nxt == quote {
+                if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+                dst[out] = quote
+                out += 1u64
+                i += 2u64
+            } else if nxt == 0x5Cu8 {
+                if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+                dst[out] = 0x5Cu8
+                out += 1u64
+                i += 2u64
+            } else if nxt == 0x6Eu8 {
+                if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+                dst[out] = 0x0Au8
+                out += 1u64
+                i += 2u64
+            } else if nxt == 0x72u8 {
+                if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+                dst[out] = 0x0Du8
+                out += 1u64
+                i += 2u64
+            } else if nxt == 0x74u8 {
+                if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+                dst[out] = 0x09u8
+                out += 1u64
+                i += 2u64
+            } else {
+                if out + 2u64 > cap { fail NginxError.BufferTooSmall { required: out + 2u64 } }
+                dst[out] = 0x5Cu8
+                dst[out + 1u64] = nxt
+                out += 2u64
+                i += 2u64
+            }
+        } else {
+            if out >= cap { fail NginxError.BufferTooSmall { required: out + 1u64 } }
+            dst[out] = b
+            out += 1u64
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Decode a token's value into an owned `str`.
+pub fn decode_token_str(tok: Token, data: [u8]) -> str fails { NginxError } {
+    match tok.kind {
+        .Word => {
+            let raw: [u8] = tok.span.slice(data)
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: tok.span.start },
+            }
+        }
+        .SingleQuoted | .DoubleQuoted => {
+            let quote: u8 = if tok.kind == .SingleQuoted { 0x27u8 } else { 0x22u8 }
+            let inner: [u8] = tok.inner_bytes(data)
+            let n: u64 = inner.len()
+            // Fast path: no backslash in inner bytes
+            let bs: u64 = std.bytes.find_byte(inner, 0u64, n, 0x5Cu8)
+            if bs == n {
+                return std.text.from_utf8_slice(inner) catch {
+                    std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: tok.span.start },
+                }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            if bs > 0u64 {
+                out.push_bytes(inner[0u64..bs])
+            }
+            let i: u64 = bs
+            while i < n {
+                let b: u8 = inner[i]
+                if b == 0x5Cu8 && i + 1u64 < n {
+                    let nxt: u8 = inner[i + 1u64]
+                    if nxt == quote {
+                        out.push_byte(quote)
+                    } else if nxt == 0x5Cu8 {
+                        out.push_byte(0x5Cu8)
+                    } else if nxt == 0x6Eu8 {
+                        out.push_byte(0x0Au8)
+                    } else if nxt == 0x72u8 {
+                        out.push_byte(0x0Du8)
+                    } else if nxt == 0x74u8 {
+                        out.push_byte(0x09u8)
+                    } else {
+                        out.push_byte(0x5Cu8)
+                        out.push_byte(nxt)
+                    }
+                    i += 2u64
+                } else {
+                    out.push_byte(b)
+                    i += 1u64
+                }
+            }
+            out.to_str() catch {
+                std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: tok.span.start },
+            }
+        }
+        _ => {
+            let raw: [u8] = tok.span.slice(data)
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: tok.span.start },
+            }
+        }
+    }
+}

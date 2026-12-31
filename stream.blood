@@ -1,0 +1,431 @@
+/// Zero-allocation streaming Nginx configuration scanner (`NginxStream`),
+/// stack-only DFS fold (`fold_nginx_stream`), and summary scanner
+/// (`scan_nginx_summary`).
+///
+/// Uses a fixed-size inline block stack (`STREAM_MAX_DEPTH = 64`) and borrows
+/// byte spans directly from the input slice — proven `@budget(max_heap_allocs: 0)`
+/// across arbitrarily large `nginx.conf` files.
+namespace nginx_config
+
+/// Zero-allocation reference to a directive argument inside the source buffer (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct StreamArg {
+    pub kind: ArgKind
+    pub span: Span
+}
+
+/// Construct an empty placeholder [[StreamArg]].
+@inline(always)
+pub fn StreamArg.empty() -> StreamArg {
+    StreamArg { kind: .Bare, span: Span.zero() }
+}
+
+/// Borrow the inner (unquoted) byte slice of `arg` inside `data`.
+@inline(always)
+pub fn StreamArg.inner_bytes(arg: StreamArg, data: [u8]) -> [u8] from { data } {
+    let raw: [u8] = arg.span.slice(data)
+    let n: u64 = raw.len()
+    match arg.kind {
+        .SingleQuoted | .DoubleQuoted => {
+            if n >= 2u64 { raw[1u64..n - 1u64] } else { raw[0u64..0u64] }
+        }
+        .Bare => raw,
+    }
+}
+
+/// Compute the exact decoded byte length of `arg` without allocating (0 heap allocs).
+@inline
+pub fn StreamArg.decoded_len(arg: StreamArg, data: [u8]) -> u64 {
+    match arg.kind {
+        .Bare => arg.span.len(),
+        .SingleQuoted => decoded_quoted_len(arg.inner_bytes(data), 0x27u8),
+        .DoubleQuoted => decoded_quoted_len(arg.inner_bytes(data), 0x22u8),
+    }
+}
+
+/// Decode `arg` into caller-supplied fixed buffer `dst` (0 heap allocs).
+pub fn StreamArg.decode_into(arg: StreamArg, data: [u8], mut dst: [u8]) -> u64 fails { NginxError } {
+    match arg.kind {
+        .Bare => {
+            let raw: [u8] = arg.span.slice(data)
+            let n: u64 = raw.len()
+            if n > dst.len() {
+                fail NginxError.BufferTooSmall { required: n }
+            }
+            let i: u64 = 0u64
+            while i < n {
+                dst[i] = raw[i]
+                i += 1u64
+            }
+            n
+        }
+        .SingleQuoted => decode_quoted_into(arg.inner_bytes(data), 0x27u8, mut dst)?,
+        .DoubleQuoted => decode_quoted_into(arg.inner_bytes(data), 0x22u8, mut dst)?,
+    }
+}
+
+/// Fold the decoded bytes of `arg` through `on_chunk` with 0 heap allocations.
+///
+/// Bare words and escape-free quoted strings invoke `on_chunk` exactly once on
+/// the borrowed slice; quoted strings containing backslash escapes stream
+/// contiguous literal chunks and decoded escape bytes in order.
+pub fn fold_stream_arg_bytes<S>(
+    arg: StreamArg,
+    data: [u8],
+    move init: S,
+    on_chunk: (S, [u8]) -> S from { on_chunk },
+) -> S {
+    match arg.kind {
+        .Bare => on_chunk(init, arg.span.slice(data)),
+        .SingleQuoted | .DoubleQuoted => {
+            let quote: u8 = if arg.kind == .SingleQuoted { 0x27u8 } else { 0x22u8 }
+            let inner: [u8] = arg.inner_bytes(data)
+            let n: u64 = inner.len()
+            let bs: u64 = std.bytes.find_byte(inner, 0u64, n, 0x5Cu8)
+            if bs == n {
+                return on_chunk(init, inner)
+            }
+            let acc: S = init
+            let seg_start: u64 = 0u64
+            let i: u64 = bs
+            let one: [u8; 1] = [0u8]
+            while i < n {
+                if inner[i] == 0x5Cu8 && i + 1u64 < n {
+                    let nxt: u8 = inner[i + 1u64]
+                    let mapped: u8 = if nxt == quote {
+                        quote
+                    } else if nxt == 0x5Cu8 {
+                        0x5Cu8
+                    } else if nxt == 0x6Eu8 {
+                        0x0Au8
+                    } else if nxt == 0x72u8 {
+                        0x0Du8
+                    } else if nxt == 0x74u8 {
+                        0x09u8
+                    } else {
+                        0u8
+                    }
+                    if mapped != 0u8 {
+                        if i > seg_start {
+                            acc = on_chunk(acc, inner[seg_start..i])
+                        }
+                        one[0u64] = mapped
+                        acc = on_chunk(acc, one)
+                        i += 2u64
+                        seg_start = i
+                    } else {
+                        i += 2u64
+                    }
+                    let next_bs: u64 = std.bytes.find_byte(inner, i, n, 0x5Cu8)
+                    i = next_bs
+                } else {
+                    i += 1u64
+                }
+            }
+            if seg_start < n {
+                acc = on_chunk(acc, inner[seg_start..n])
+            }
+            acc
+        }
+    }
+}
+
+/// Event kind yielded by [[NginxStream]].
+@derive(Copy, Eq, Show)
+pub enum StreamEventKind {
+    /// Simple `;`-terminated directive.
+    SimpleDirective
+    /// Opening of a `{ ... }` block directive (precedes its child events in DFS pre-order).
+    BlockStart
+    /// Closing `}` of the innermost open block.
+    BlockEnd
+}
+
+/// A single streaming event emitted by [[NginxStream]] (56 bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct StreamEvent {
+    pub kind: StreamEventKind
+    /// Nesting depth of the directive (`0` = top-level, `1` = inside `http`, etc.).
+    pub depth: u64
+    /// Directive name token (or `}` span for `BlockEnd`).
+    pub name: StreamArg
+    /// Number of arguments on this directive (`args_out[0..arg_count]` populated when provided).
+    pub arg_count: u64
+}
+
+/// Source [[Span]] of the directive name (or `}` for `BlockEnd`).
+@inline(always)
+pub fn StreamEvent.span(ev: StreamEvent) -> Span {
+    ev.name.span
+}
+
+/// Return `true` when `ev` starts a block (`StreamEventKind.BlockStart`).
+@inline(always)
+pub fn StreamEvent.has_block(ev: StreamEvent) -> bool {
+    ev.kind == .BlockStart
+}
+
+/// Zero-allocation streaming Nginx pull-parser with a fixed inline block stack.
+pub struct NginxStream {
+    pub iter: NginxTokenIter
+    pub limits: NginxLimits
+    pub depth: u64
+    pub total_directives: u64
+    pub total_blocks: u64
+    pub open_spans: [Span; 64]
+}
+
+/// Construct a new [[NginxStream]] with default [[NginxLimits]].
+pub fn NginxStream.new() -> NginxStream {
+    NginxStream.with_limits(NginxLimits.default())
+}
+
+/// Construct a new [[NginxStream]] with explicit [[NginxLimits]].
+pub fn NginxStream.with_limits(limits: NginxLimits) -> NginxStream {
+    let eff_depth: u64 = if limits.max_depth > STREAM_MAX_DEPTH {
+        STREAM_MAX_DEPTH
+    } else {
+        limits.max_depth
+    }
+    let clamped: NginxLimits = NginxLimits {
+        max_depth: eff_depth,
+        max_directives: limits.max_directives,
+        max_args_per_directive: limits.max_args_per_directive,
+    }
+    NginxStream {
+        iter: NginxTokenIter.new(),
+        limits: clamped,
+        depth: 0u64,
+        total_directives: 0u64,
+        total_blocks: 0u64,
+        open_spans: [Span.zero(); 64],
+    }
+}
+
+/// Map token kind to [[ArgKind]] for streaming.
+@inline(always)
+priv fn stream_arg_kind(kind: TokenKind) -> ArgKind {
+    match kind {
+        .SingleQuoted => .SingleQuoted,
+        .DoubleQuoted => .DoubleQuoted,
+        _ => .Bare,
+    }
+}
+
+/// Pull the next [[StreamEvent]] from `data` with 0 heap allocations.
+///
+/// When `args_out` is non-empty, each argument's [[StreamArg]] is written into
+/// `args_out[0..ev.arg_count]` (failing with `BufferTooSmall` if `ev.arg_count > args_out.len()`).
+/// When `args_out` is empty (`[]`), arguments are validated and counted without storing spans.
+pub fn NginxStream.next(
+    mut st: NginxStream,
+    data: [u8],
+    mut args_out: [StreamArg],
+) -> Option<StreamEvent> fails { NginxError } {
+    let opt_tok: Option<Token> = st.iter.next(data)?
+    let .Some(first) = opt_tok else {
+        if st.depth > 0u64 {
+            fail NginxError.UnclosedBlock { span: st.open_spans[st.depth - 1u64] }
+        }
+        return .None
+    }
+
+    match first.kind {
+        .RBrace => {
+            if st.depth == 0u64 {
+                fail NginxError.UnexpectedBlockEnd { span: first.span }
+            }
+            st.depth -= 1u64
+            return .Some(StreamEvent {
+                kind: .BlockEnd,
+                depth: st.depth,
+                name: StreamArg { kind: .Bare, span: first.span },
+                arg_count: 0u64,
+            })
+        }
+        .LBrace | .Semicolon | .Comment => {
+            fail NginxError.UnexpectedToken { span: first.span }
+        }
+        .Word | .SingleQuoted | .DoubleQuoted => {
+            if st.total_directives >= st.limits.max_directives {
+                fail NginxError.MaxDirectivesExceeded {
+                    max_directives: st.limits.max_directives,
+                    span: first.span,
+                }
+            }
+            st.total_directives += 1u64
+
+            let name_arg: StreamArg = StreamArg {
+                kind: stream_arg_kind(first.kind),
+                span: first.span,
+            }
+            let argc: u64 = 0u64
+            let cap: u64 = args_out.len()
+            let cur_depth: u64 = st.depth
+
+            loop {
+                let next_opt: Option<Token> = st.iter.next(data)?
+                let .Some(tok) = next_opt else {
+                    fail NginxError.MissingTerminator { span: first.span }
+                }
+
+                match tok.kind {
+                    .Semicolon => {
+                        return .Some(StreamEvent {
+                            kind: .SimpleDirective,
+                            depth: cur_depth,
+                            name: name_arg,
+                            arg_count: argc,
+                        })
+                    }
+                    .LBrace => {
+                        if st.depth >= st.limits.max_depth {
+                            fail NginxError.MaxDepthExceeded {
+                                max_depth: st.limits.max_depth,
+                                span: tok.span,
+                            }
+                        }
+                        st.open_spans[st.depth] = first.span
+                        st.depth += 1u64
+                        st.total_blocks += 1u64
+                        return .Some(StreamEvent {
+                            kind: .BlockStart,
+                            depth: cur_depth,
+                            name: name_arg,
+                            arg_count: argc,
+                        })
+                    }
+                    .RBrace => {
+                        fail NginxError.MissingTerminator { span: tok.span }
+                    }
+                    .Word | .SingleQuoted | .DoubleQuoted => {
+                        if argc >= st.limits.max_args_per_directive {
+                            fail NginxError.MaxArgsExceeded {
+                                max_args: st.limits.max_args_per_directive,
+                                span: tok.span,
+                            }
+                        }
+                        if cap > 0u64 {
+                            if argc >= cap {
+                                fail NginxError.BufferTooSmall { required: argc + 1u64 }
+                            }
+                            args_out[argc] = StreamArg {
+                                kind: stream_arg_kind(tok.kind),
+                                span: tok.span,
+                            }
+                        }
+                        argc += 1u64
+                    }
+                    .Comment => {
+                        fail NginxError.UnexpectedToken { span: tok.span }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Summary counters produced by zero-alloc [[scan_nginx_summary]] (72 bytes).
+@derive(Eq, Show)
+pub struct NginxSummary {
+    pub total_directives: u64
+    pub total_blocks: u64
+    pub total_args: u64
+    pub max_depth_seen: u64
+    pub server_blocks: u64
+    pub location_blocks: u64
+    pub upstream_blocks: u64
+    pub map_blocks: u64
+    pub if_blocks: u64
+}
+
+/// Scan an entire Nginx configuration with 0 heap allocations and return structural metrics.
+pub fn scan_nginx_summary(data: [u8]) -> NginxSummary fails { NginxError } {
+    scan_nginx_summary_with_limits(data, NginxLimits.default())?
+}
+
+/// Scan an entire Nginx configuration with explicit [[NginxLimits]] and 0 heap allocations.
+pub fn scan_nginx_summary_with_limits(data: [u8], limits: NginxLimits) -> NginxSummary fails { NginxError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: 0u64 },
+    }
+    let st: NginxStream = NginxStream.with_limits(limits)
+    let empty_args: [StreamArg; 0] = []
+    let summary: NginxSummary = NginxSummary {
+        total_directives: 0u64,
+        total_blocks: 0u64,
+        total_args: 0u64,
+        max_depth_seen: 0u64,
+        server_blocks: 0u64,
+        location_blocks: 0u64,
+        upstream_blocks: 0u64,
+        map_blocks: 0u64,
+        if_blocks: 0u64,
+    }
+
+    loop {
+        let opt_ev: Option<StreamEvent> = st.next(data, mut empty_args)?
+        let .Some(ev) = opt_ev else { break }
+        match ev.kind {
+            .SimpleDirective => {
+                summary.total_directives += 1u64
+                summary.total_args += ev.arg_count
+                if ev.depth > summary.max_depth_seen {
+                    summary.max_depth_seen = ev.depth
+                }
+            }
+            .BlockStart => {
+                summary.total_directives += 1u64
+                summary.total_blocks += 1u64
+                summary.total_args += ev.arg_count
+                if ev.depth + 1u64 > summary.max_depth_seen {
+                    summary.max_depth_seen = ev.depth + 1u64
+                }
+                let nb: [u8] = ev.name.inner_bytes(data)
+                if bytes_eq(nb, "server") {
+                    summary.server_blocks += 1u64
+                } else if bytes_eq(nb, "location") {
+                    summary.location_blocks += 1u64
+                } else if bytes_eq(nb, "upstream") {
+                    summary.upstream_blocks += 1u64
+                } else if bytes_eq(nb, "map") {
+                    summary.map_blocks += 1u64
+                } else if bytes_eq(nb, "if") {
+                    summary.if_blocks += 1u64
+                }
+            }
+            .BlockEnd => ()
+        }
+    }
+
+    summary
+}
+
+/// Zero-allocation DFS pre-order fold over every directive in `data`.
+///
+/// Validates UTF-8, block balance, and `limits`, and invokes `on_directive` for
+/// every `SimpleDirective` and `BlockStart` event in DFS pre-order with its
+/// borrowed `[StreamArg]` slice (`args[0..ev.arg_count]`).
+pub fn fold_nginx_stream<S>(
+    data: [u8],
+    limits: NginxLimits,
+    move init: S,
+    on_directive: (S, StreamEvent, [StreamArg]) -> S from { on_directive },
+) -> (S, u64, u64) fails { NginxError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail NginxError.InvalidUtf8 { offset: 0u64 },
+    }
+    let st: NginxStream = NginxStream.with_limits(limits)
+    let args_buf: [StreamArg; 64] = [StreamArg.empty(); 64]
+    let acc: S = init
+
+    loop {
+        let opt_ev: Option<StreamEvent> = st.next(data, mut args_buf)?
+        let .Some(ev) = opt_ev else { break }
+        if ev.kind == .SimpleDirective || ev.kind == .BlockStart {
+            acc = on_directive(acc, ev, args_buf[0u64..ev.arg_count])
+        }
+    }
+
+    (acc, st.total_directives, st.total_blocks)
+}

@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation Nginx configuration (`nginx.conf`) lexer, full
+/// nested-block AST parser, semantic validators, zero-alloc streaming scanner,
+/// and canonical round-trip formatter over `[u8]` and `str`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "nginx_config"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

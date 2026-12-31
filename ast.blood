@@ -1,0 +1,1064 @@
+/// Nginx configuration AST, variable interpolation helpers, high-level semantic
+/// extractors (`LocationSpec`, `ListenSpec`, `UpstreamServer`, `HttpStatusReturn`,
+/// `ServerBlock`, `LocationBlock`, `UpstreamBlock`), and structural validator.
+namespace nginx_config
+
+// ---------------------------------------------------------------------------
+// Core AST Types
+// ---------------------------------------------------------------------------
+
+/// Lexical quoting style preserved on each parsed [[Arg]].
+@derive(Copy, Eq, Show)
+pub enum ArgKind {
+    /// Unquoted bare word.
+    Bare
+    /// Single-quoted `'...'` argument.
+    SingleQuoted
+    /// Double-quoted `"..."` argument.
+    DoubleQuoted
+}
+
+/// Piece of an argument after decomposing `$name` / `${name}` variable interpolations.
+@derive(Eq, Show)
+pub enum VarPart {
+    /// Literal text segment.
+    Literal { pub text: str }
+    /// Interpolated variable reference (`$name` or `${name}`).
+    Variable { pub name: str, pub braced: bool }
+}
+
+/// A single directive argument with decoded text, original quoting style, and [[Span]].
+@derive(Eq, Show)
+pub struct Arg {
+    pub kind: ArgKind
+    pub value: str
+    pub span: Span
+}
+
+/// Construct a bare [[Arg]] with a synthetic zero span.
+pub fn Arg.bare(value: str) -> Arg {
+    Arg { kind: .Bare, value: value.clone(), span: Span.zero() }
+}
+
+/// Construct a single-quoted [[Arg]] with a synthetic zero span.
+pub fn Arg.single_quoted(value: str) -> Arg {
+    Arg { kind: .SingleQuoted, value: value.clone(), span: Span.zero() }
+}
+
+/// Construct a double-quoted [[Arg]] with a synthetic zero span.
+pub fn Arg.double_quoted(value: str) -> Arg {
+    Arg { kind: .DoubleQuoted, value: value.clone(), span: Span.zero() }
+}
+
+/// Borrow the decoded argument value as a `view str`.
+@inline(always)
+pub fn Arg.as_str(a: Arg) -> view str from { a } {
+    a.value
+}
+
+/// Return `true` if `a` contains at least one `$var` or `${var}` interpolation.
+pub fn Arg.has_variables(a: Arg) -> bool {
+    let b: [u8] = a.value
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = std.bytes.find_byte(b, i, n, 0x24u8)
+        if hit >= n {
+            return false
+        }
+        // Skip escaped \$
+        if hit > 0u64 && b[hit - 1u64] == 0x5Cu8 {
+            i = hit + 1u64
+            continue
+        }
+        if hit + 1u64 < n {
+            let nxt: u8 = b[hit + 1u64]
+            if nxt == 0x7Bu8 {
+                let close: u64 = std.bytes.find_byte(b, hit + 2u64, n, 0x7Du8)
+                if close < n && close > hit + 2u64 {
+                    return true
+                }
+            } else if is_var_start_byte(nxt) {
+                return true
+            }
+        }
+        i = hit + 1u64
+    }
+    false
+}
+
+/// Extract all `$var` / `${var}` variable names referenced in `a`, in order.
+pub fn Arg.variables(a: Arg) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = a.value
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = std.bytes.find_byte(b, i, n, 0x24u8)
+        if hit >= n {
+            break
+        }
+        if hit > 0u64 && b[hit - 1u64] == 0x5Cu8 {
+            i = hit + 1u64
+            continue
+        }
+        if hit + 1u64 < n {
+            let nxt: u8 = b[hit + 1u64]
+            if nxt == 0x7Bu8 {
+                let close: u64 = std.bytes.find_byte(b, hit + 2u64, n, 0x7Du8)
+                if close < n && close > hit + 2u64 {
+                    let vname: str = std.text.from_utf8_slice(b[hit + 2u64..close]) ?? ""
+                    out.push(move vname)
+                    i = close + 1u64
+                    continue
+                }
+            } else if is_var_start_byte(nxt) {
+                let end: u64 = hit + 2u64
+                while end < n && is_var_cont_byte(b[end]) {
+                    end += 1u64
+                }
+                let vname: str = std.text.from_utf8_slice(b[hit + 1u64..end]) ?? ""
+                out.push(move vname)
+                i = end
+                continue
+            }
+        }
+        i = hit + 1u64
+    }
+    out
+}
+
+/// Split `a` into an ordered sequence of literal segments and variable references.
+pub fn Arg.parts(a: Arg) -> Vec<VarPart> {
+    let out: Vec<VarPart> = []
+    let b: [u8] = a.value
+    let n: u64 = b.len()
+    let lit_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = std.bytes.find_byte(b, i, n, 0x24u8)
+        if hit >= n {
+            break
+        }
+        if hit > 0u64 && b[hit - 1u64] == 0x5Cu8 {
+            i = hit + 1u64
+            continue
+        }
+        if hit + 1u64 < n {
+            let nxt: u8 = b[hit + 1u64]
+            if nxt == 0x7Bu8 {
+                let close: u64 = std.bytes.find_byte(b, hit + 2u64, n, 0x7Du8)
+                if close < n && close > hit + 2u64 {
+                    if hit > lit_start {
+                        let lit: str = std.text.from_utf8_slice(b[lit_start..hit]) ?? ""
+                        out.push(.Literal { text: move lit })
+                    }
+                    let vname: str = std.text.from_utf8_slice(b[hit + 2u64..close]) ?? ""
+                    out.push(.Variable { name: move vname, braced: true })
+                    i = close + 1u64
+                    lit_start = i
+                    continue
+                }
+            } else if is_var_start_byte(nxt) {
+                if hit > lit_start {
+                    let lit: str = std.text.from_utf8_slice(b[lit_start..hit]) ?? ""
+                    out.push(.Literal { text: move lit })
+                }
+                let end: u64 = hit + 2u64
+                while end < n && is_var_cont_byte(b[end]) {
+                    end += 1u64
+                }
+                let vname: str = std.text.from_utf8_slice(b[hit + 1u64..end]) ?? ""
+                out.push(.Variable { name: move vname, braced: false })
+                i = end
+                lit_start = i
+                continue
+            }
+        }
+        i = hit + 1u64
+    }
+    if lit_start < n {
+        let tail: str = std.text.from_utf8_slice(b[lit_start..n]) ?? ""
+        out.push(.Literal { text: move tail })
+    }
+    out
+}
+
+/// Substitute known `$var` / `${var}` references using a HashDoS-safe `std.SecureMap`.
+/// Unknown variables are left intact in their original syntax.
+pub fn Arg.substitute(a: Arg, vars: std.SecureMap<str, str>) -> str {
+    let parts: Vec<VarPart> = a.parts()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.value.len())
+    let i: u64 = 0u64
+    let n: u64 = parts.len()
+    while i < n {
+        if parts.get_view(i) is .Some(p) {
+            match p {
+                .Literal { text } => buf.push_str(text),
+                .Variable { name, braced } => {
+                    if vars.get_view(name) is .Some(repl) {
+                        buf.push_str(repl)
+                    } else if braced {
+                        buf.push_byte(0x24u8)
+                        buf.push_byte(0x7Bu8)
+                        buf.push_str(name)
+                        buf.push_byte(0x7Du8)
+                    } else {
+                        buf.push_byte(0x24u8)
+                        buf.push_str(name)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    buf.to_str() ?? a.value.clone()
+}
+
+/// A parsed Nginx directive — either simple (`name args;`) or block (`name args { ... }`).
+@derive(Eq, Show)
+pub struct Directive {
+    pub name: str
+    pub args: Vec<Arg>
+    pub block: Option<Vec<Directive>>
+    pub span: Span
+}
+
+/// Construct a simple (non-block) [[Directive]].
+pub fn Directive.simple(name: str, move args: Vec<Arg>) -> Directive {
+    Directive { name: name.clone(), args: move args, block: .None, span: Span.zero() }
+}
+
+/// Construct a block [[Directive]].
+pub fn Directive.with_block(name: str, move args: Vec<Arg>, move children: Vec<Directive>) -> Directive {
+    Directive { name: name.clone(), args: move args, block: .Some(move children), span: Span.zero() }
+}
+
+/// Return `true` if `d` owns a `{ ... }` block.
+@inline(always)
+pub fn Directive.is_block(d: Directive) -> bool {
+    d.block.is_some()
+}
+
+/// Return `true` if `d` is a simple `;`-terminated directive.
+@inline(always)
+pub fn Directive.is_simple(d: Directive) -> bool {
+    d.block.is_none()
+}
+
+/// Return the number of arguments on `d`.
+@inline(always)
+pub fn Directive.arg_count(d: Directive) -> u64 {
+    d.args.len()
+}
+
+/// Borrow argument `idx` as a `view str`, or `.None` if out of bounds.
+@inline
+pub fn Directive.arg_str(d: Directive, idx: u64) -> Option<view str> from { d } {
+    if d.args.get_view(idx) is .Some(a) {
+        .Some(a.value)
+    } else {
+        .None
+    }
+}
+
+/// Count this directive plus all nested descendant directives recursively.
+pub fn Directive.total_count(d: Directive) -> u64 {
+    let count: u64 = 1u64
+    if d.block is .Some(children) {
+        let i: u64 = 0u64
+        let n: u64 = children.len()
+        while i < n {
+            if children.get_view(i) is .Some(ch) {
+                count += ch.total_count()
+            }
+            i += 1u64
+        }
+    }
+    count
+}
+
+/// Root Nginx configuration AST.
+@derive(Eq, Show)
+pub struct NginxConfig {
+    pub directives: Vec<Directive>
+}
+
+/// Construct an empty [[NginxConfig]].
+pub fn NginxConfig.empty() -> NginxConfig {
+    NginxConfig { directives: [] }
+}
+
+/// Count all directives across the entire tree (top-level + nested blocks).
+pub fn NginxConfig.total_directives(cfg: NginxConfig) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = cfg.directives.len()
+    while i < n {
+        if cfg.directives.get_view(i) is .Some(d) {
+            total += d.total_count()
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Count all block directives across the entire tree.
+pub fn NginxConfig.total_blocks(cfg: NginxConfig) -> u64 {
+    count_blocks_in_slice(cfg.directives)
+}
+
+priv fn count_blocks_in_slice(dirs: [Directive]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        if dirs[i].block is .Some(children) {
+            total += 1u64 + count_blocks_in_slice(children)
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Collect copies of every directive matching `name` in DFS pre-order.
+pub fn NginxConfig.find_directives(cfg: NginxConfig, name: str) -> Vec<Directive> {
+    let out: Vec<Directive> = []
+    collect_named_directives(cfg.directives, name, mut out)
+    out
+}
+
+priv fn collect_named_directives(dirs: [Directive], name: str, mut out: Vec<Directive>) {
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        if dirs[i].name == name {
+            out.push(dirs[i].clone())
+        }
+        if dirs[i].block is .Some(children) {
+            collect_named_directives(children, name, mut out)
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Semantic Types & Extractors
+// ---------------------------------------------------------------------------
+
+/// Matching modifier for an Nginx `location` block.
+@derive(Copy, Eq, Show)
+pub enum LocationModifier {
+    /// `location = /path` — exact match.
+    Exact
+    /// `location /prefix` — standard prefix match.
+    Prefix
+    /// `location ^~ /prefix` — preferential non-regex prefix match.
+    PreferentialPrefix
+    /// `location ~ regex` — case-sensitive regular expression match.
+    RegexCaseSensitive
+    /// `location ~* regex` — case-insensitive regular expression match.
+    RegexCaseInsensitive
+    /// `location @name` — named internal location.
+    Named
+}
+
+/// Parsed semantic view of a `location` directive header.
+@derive(Eq, Show)
+pub struct LocationSpec {
+    pub modifier: LocationModifier
+    pub pattern: str
+    pub span: Span
+}
+
+/// Extract a [[LocationSpec]] from a `location` [[Directive]].
+pub fn parse_location_spec(d: Directive) -> LocationSpec fails { NginxError } {
+    if d.name != "location" || !d.is_block() {
+        fail NginxError.InvalidLocation { span: d.span }
+    }
+    let argc: u64 = d.args.len()
+    if argc == 1u64 {
+        let pat: str = d.args[0u64].value.clone()
+        if pat.is_empty() {
+            fail NginxError.InvalidLocation { span: d.span }
+        }
+        let mod_kind: LocationModifier = if pat.starts_with("@") { .Named } else { .Prefix }
+        return LocationSpec { modifier: mod_kind, pattern: move pat, span: d.span }
+    }
+    if argc == 2u64 {
+        let m: view str = d.args[0u64].value
+        let pat: str = d.args[1u64].value.clone()
+        if pat.is_empty() {
+            fail NginxError.InvalidLocation { span: d.span }
+        }
+        let mod_kind: LocationModifier = if m == "=" {
+            .Exact
+        } else if m == "^~" {
+            .PreferentialPrefix
+        } else if m == "~" {
+            .RegexCaseSensitive
+        } else if m == "~*" {
+            .RegexCaseInsensitive
+        } else {
+            fail NginxError.InvalidLocation { span: d.args[0u64].span }
+        }
+        return LocationSpec { modifier: mod_kind, pattern: move pat, span: d.span }
+    }
+    fail NginxError.InvalidLocation { span: d.span }
+}
+
+/// Address classification for an Nginx `listen` directive.
+@derive(Copy, Eq, Show)
+pub enum ListenAddrKind {
+    /// Bare port number (e.g., `80`, `443`).
+    PortOnly
+    /// Wildcard port (`*:80`, `*:443`).
+    StarPort
+    /// IPv4 address or `ipv4:port` (e.g., `127.0.0.1:8080`, `0.0.0.0:80`).
+    Ipv4
+    /// IPv6 bracketed address or `[ipv6]:port` (e.g., `[::]:443`, `[::1]:8080`).
+    Ipv6
+    /// Unix domain socket (`unix:/run/nginx.sock`).
+    Unix
+}
+
+/// Parsed semantic view of a `listen` directive.
+@derive(Eq, Show)
+pub struct ListenSpec {
+    pub addr_kind: ListenAddrKind
+    pub address: str
+    pub port: Option<u16>
+    pub default_server: bool
+    pub ssl: bool
+    pub http2: bool
+    pub http3: bool
+    pub proxy_protocol: bool
+    pub reuseport: bool
+    pub deferred: bool
+    pub bind: bool
+    pub ipv6only: Option<bool>
+    pub backlog: Option<i32>
+    pub span: Span
+}
+
+/// Parse an address token from a `listen` directive into `(ListenAddrKind, Option<u16>)`.
+priv fn classify_listen_addr(addr: [u8], span: Span) -> (ListenAddrKind, Option<u16>) fails { NginxError } {
+    let n: u64 = addr.len()
+    if n == 0u64 {
+        fail NginxError.InvalidListen { span: span }
+    }
+    if bytes_starts_with(addr, "unix:") {
+        if n <= 5u64 {
+            fail NginxError.InvalidListen { span: span }
+        }
+        return (.Unix, .None)
+    }
+    if bytes_starts_with(addr, "*:") {
+        let .Some(p) = parse_port_u16(addr[2u64..n]) else {
+            fail NginxError.InvalidListen { span: span }
+        }
+        return (.StarPort, .Some(p))
+    }
+    // Pure port number?
+    if parse_port_u16(addr) is .Some(p) {
+        return (.PortOnly, .Some(p))
+    }
+    // Bracketed IPv6: `[::]:443` or `[::]`
+    if addr[0u64] == 0x5Bu8 {
+        let close: u64 = std.bytes.find_byte(addr, 1u64, n, 0x5Du8)
+        if close >= n || close == 1u64 {
+            fail NginxError.InvalidListen { span: span }
+        }
+        if close + 1u64 == n {
+            return (.Ipv6, .None)
+        }
+        if addr[close + 1u64] != 0x3Au8 {
+            fail NginxError.InvalidListen { span: span }
+        }
+        let .Some(p) = parse_port_u16(addr[close + 2u64..n]) else {
+            fail NginxError.InvalidListen { span: span }
+        }
+        return (.Ipv6, .Some(p))
+    }
+    // IPv4 with optional `:port` (or hostname:port)
+    let colon: u64 = std.bytes.find_byte(addr, 0u64, n, 0x3Au8)
+    if colon < n {
+        let host_part: [u8] = addr[0u64..colon]
+        let port_part: [u8] = addr[colon + 1u64..n]
+        if host_part.len() == 0u64 {
+            fail NginxError.InvalidListen { span: span }
+        }
+        let .Some(p) = parse_port_u16(port_part) else {
+            fail NginxError.InvalidListen { span: span }
+        }
+        return (.Ipv4, .Some(p))
+    }
+    if is_valid_ipv4(addr) {
+        return (.Ipv4, .None)
+    }
+    fail NginxError.InvalidListen { span: span }
+}
+
+/// Extract a [[ListenSpec]] from a `listen` [[Directive]].
+pub fn parse_listen_spec(d: Directive) -> ListenSpec fails { NginxError } {
+    if d.name != "listen" || d.is_block() || d.args.is_empty() {
+        fail NginxError.InvalidListen { span: d.span }
+    }
+    let addr_arg: view str = d.args[0u64].value
+    let (kind, port) = classify_listen_addr(addr_arg, d.args[0u64].span)?
+
+    let spec: ListenSpec = ListenSpec {
+        addr_kind: kind,
+        address: d.args[0u64].value.clone(),
+        port: port,
+        default_server: false,
+        ssl: false,
+        http2: false,
+        http3: false,
+        proxy_protocol: false,
+        reuseport: false,
+        deferred: false,
+        bind: false,
+        ipv6only: .None,
+        backlog: .None,
+        span: d.span,
+    }
+
+    let i: u64 = 1u64
+    let n: u64 = d.args.len()
+    while i < n {
+        let flag: view str = d.args[i].value
+        let fspan: Span = d.args[i].span
+        if flag == "default_server" || flag == "default" {
+            spec.default_server = true
+        } else if flag == "ssl" {
+            spec.ssl = true
+        } else if flag == "http2" {
+            spec.http2 = true
+        } else if flag == "http3" || flag == "quic" {
+            spec.http3 = true
+        } else if flag == "proxy_protocol" {
+            spec.proxy_protocol = true
+        } else if flag == "reuseport" {
+            spec.reuseport = true
+        } else if flag == "deferred" {
+            spec.deferred = true
+        } else if flag == "bind" {
+            spec.bind = true
+        } else if flag == "ipv6only=on" {
+            spec.ipv6only = .Some(true)
+        } else if flag == "ipv6only=off" {
+            spec.ipv6only = .Some(false)
+        } else if bytes_starts_with(flag, "backlog=") {
+            let fb: [u8] = flag
+            let .Some(bl) = parse_ascii_i32(fb[8u64..fb.len()]) else {
+                fail NginxError.InvalidListen { span: fspan }
+            }
+            spec.backlog = .Some(bl)
+        } else if bytes_starts_with(flag, "setfib=")
+            || bytes_starts_with(flag, "fastopen=")
+            || bytes_starts_with(flag, "rcvbuf=")
+            || bytes_starts_with(flag, "sndbuf=")
+            || bytes_starts_with(flag, "so_keepalive=")
+            || flag == "spdy"
+        {
+            // Recognized listen parameter
+            ()
+        } else {
+            fail NginxError.InvalidListen { span: fspan }
+        }
+        i += 1u64
+    }
+    spec
+}
+
+/// Parsed semantic view of a `server ...;` entry inside an `upstream` block.
+@derive(Eq, Show)
+pub struct UpstreamServer {
+    pub address: str
+    pub weight: Option<u32>
+    pub max_fails: Option<u32>
+    pub fail_timeout: Option<str>
+    pub max_conns: Option<u32>
+    pub backup: bool
+    pub down: bool
+    pub resolve: bool
+    pub span: Span
+}
+
+/// Extract an [[UpstreamServer]] from a `server` directive inside an `upstream` block.
+pub fn parse_upstream_server(d: Directive) -> UpstreamServer fails { NginxError } {
+    if d.name != "server" || d.is_block() || d.args.is_empty() {
+        fail NginxError.InvalidUpstreamServer { span: d.span }
+    }
+    let srv: UpstreamServer = UpstreamServer {
+        address: d.args[0u64].value.clone(),
+        weight: .None,
+        max_fails: .None,
+        fail_timeout: .None,
+        max_conns: .None,
+        backup: false,
+        down: false,
+        resolve: false,
+        span: d.span,
+    }
+    let i: u64 = 1u64
+    let n: u64 = d.args.len()
+    while i < n {
+        let p: view str = d.args[i].value
+        let pb: [u8] = p
+        let pspan: Span = d.args[i].span
+        if p == "backup" {
+            srv.backup = true
+        } else if p == "down" {
+            srv.down = true
+        } else if p == "resolve" {
+            srv.resolve = true
+        } else if bytes_starts_with(pb, "weight=") {
+            let .Some(w) = parse_ascii_u64(pb[7u64..pb.len()]) else {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            if w == 0u64 || w > 4294967295u64 {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            srv.weight = .Some(w.to_u32())
+        } else if bytes_starts_with(pb, "max_fails=") {
+            let .Some(mf) = parse_ascii_u64(pb[10u64..pb.len()]) else {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            if mf > 4294967295u64 {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            srv.max_fails = .Some(mf.to_u32())
+        } else if bytes_starts_with(pb, "max_conns=") {
+            let .Some(mc) = parse_ascii_u64(pb[10u64..pb.len()]) else {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            if mc > 4294967295u64 {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            srv.max_conns = .Some(mc.to_u32())
+        } else if bytes_starts_with(pb, "fail_timeout=") {
+            if pb.len() <= 13u64 {
+                fail NginxError.InvalidUpstreamServer { span: pspan }
+            }
+            let ft: str = std.text.from_utf8_slice(pb[13u64..pb.len()]) ?? ""
+            srv.fail_timeout = .Some(move ft)
+        } else if bytes_starts_with(pb, "slow_start=") || bytes_starts_with(pb, "route=") {
+            ()
+        } else {
+            fail NginxError.InvalidUpstreamServer { span: pspan }
+        }
+        i += 1u64
+    }
+    srv
+}
+
+/// Parsed semantic view of an HTTP `return` directive.
+@derive(Eq, Show)
+pub struct HttpStatusReturn {
+    pub code: Option<u16>
+    pub body_or_url: Option<str>
+    pub is_redirect: bool
+    pub span: Span
+}
+
+/// Return `true` for HTTP redirect status codes (`301`, `302`, `303`, `307`, `308`).
+@inline(always)
+pub fn is_redirect_status(code: u16) -> bool {
+    code == 301u16 || code == 302u16 || code == 303u16 || code == 307u16 || code == 308u16
+}
+
+/// Extract an [[HttpStatusReturn]] from a `return` [[Directive]].
+pub fn parse_http_return(d: Directive) -> HttpStatusReturn fails { NginxError } {
+    if d.name != "return" || d.is_block() {
+        fail NginxError.InvalidReturn { span: d.span }
+    }
+    let argc: u64 = d.args.len()
+    if argc == 1u64 {
+        let a0: view str = d.args[0u64].value
+        if parse_http_status(a0) is .Some(code) {
+            return HttpStatusReturn {
+                code: .Some(code),
+                body_or_url: .None,
+                is_redirect: is_redirect_status(code),
+                span: d.span,
+            }
+        }
+        // Single-argument URL redirect (e.g., `return https://example.test;` or `return $scheme://...;`)
+        if a0.starts_with("http://") || a0.starts_with("https://") || a0.starts_with("$$scheme") {
+            return HttpStatusReturn {
+                code: .None,
+                body_or_url: .Some(d.args[0u64].value.clone()),
+                is_redirect: true,
+                span: d.span,
+            }
+        }
+        fail NginxError.InvalidReturn { span: d.args[0u64].span }
+    }
+    if argc == 2u64 {
+        let .Some(code) = parse_http_status(d.args[0u64].value) else {
+            fail NginxError.InvalidReturn { span: d.args[0u64].span }
+        }
+        return HttpStatusReturn {
+            code: .Some(code),
+            body_or_url: .Some(d.args[1u64].value.clone()),
+            is_redirect: is_redirect_status(code),
+            span: d.span,
+        }
+    }
+    fail NginxError.InvalidReturn { span: d.span }
+}
+
+/// High-level summary of a `server { ... }` virtual host block.
+@derive(Eq, Show)
+pub struct ServerBlock {
+    pub listens: Vec<ListenSpec>
+    pub server_names: Vec<str>
+    pub locations: Vec<LocationSpec>
+    pub root: Option<str>
+    pub span: Span
+}
+
+/// High-level summary of a `location ... { ... }` block.
+@derive(Eq, Show)
+pub struct LocationBlock {
+    pub spec: LocationSpec
+    pub proxy_pass: Option<str>
+    pub root: Option<str>
+    pub alias: Option<str>
+    pub span: Span
+}
+
+/// High-level summary of an `upstream name { ... }` pool block.
+@derive(Eq, Show)
+pub struct UpstreamBlock {
+    pub name: str
+    pub servers: Vec<UpstreamServer>
+    pub keepalive: Option<u32>
+    pub span: Span
+}
+
+/// Find and extract all `server { ... }` virtual host blocks in `cfg` (DFS pre-order).
+pub fn find_servers(cfg: NginxConfig) -> Vec<ServerBlock> {
+    let out: Vec<ServerBlock> = []
+    collect_servers(cfg.directives, mut out)
+    out
+}
+
+priv fn collect_servers(dirs: [Directive], mut out: Vec<ServerBlock>) {
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        let d: view Directive = dirs[i]
+        if d.name == "server" && d.block is .Some(children) {
+            let listens: Vec<ListenSpec> = []
+            let names: Vec<str> = []
+            let locs: Vec<LocationSpec> = []
+            let root_val: Option<str> = .None
+            let j: u64 = 0u64
+            let m: u64 = children.len()
+            while j < m {
+                if children.get_view(j) is .Some(ch) {
+                    if ch.name == "listen" {
+                        if (try parse_listen_spec(ch)) is .Ok(ls) {
+                            listens.push(move ls)
+                        }
+                    } else if ch.name == "server_name" {
+                        let k: u64 = 0u64
+                        while k < ch.args.len() {
+                            names.push(ch.args[k].value.clone())
+                            k += 1u64
+                        }
+                    } else if ch.name == "location" {
+                        if (try parse_location_spec(ch)) is .Ok(loc) {
+                            locs.push(move loc)
+                        }
+                    } else if ch.name == "root" && ch.args.len() >= 1u64 {
+                        root_val = .Some(ch.args[0u64].value.clone())
+                    }
+                }
+                j += 1u64
+            }
+            out.push(ServerBlock {
+                listens: move listens,
+                server_names: move names,
+                locations: move locs,
+                root: move root_val,
+                span: d.span,
+            })
+        } else if d.block is .Some(children) {
+            collect_servers(children, mut out)
+        }
+        i += 1u64
+    }
+}
+
+/// Find and extract all `location ... { ... }` blocks in `cfg` (DFS pre-order).
+pub fn find_locations(cfg: NginxConfig) -> Vec<LocationBlock> {
+    let out: Vec<LocationBlock> = []
+    collect_locations(cfg.directives, mut out)
+    out
+}
+
+priv fn collect_locations(dirs: [Directive], mut out: Vec<LocationBlock>) {
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        let d: view Directive = dirs[i]
+        if d.name == "location" && d.block is .Some(children) {
+            if (try parse_location_spec(d)) is .Ok(spec) {
+                let pp: Option<str> = .None
+                let rt: Option<str> = .None
+                let al: Option<str> = .None
+                let j: u64 = 0u64
+                let m: u64 = children.len()
+                while j < m {
+                    if children.get_view(j) is .Some(ch) {
+                        if ch.name == "proxy_pass" && ch.args.len() >= 1u64 {
+                            pp = .Some(ch.args[0u64].value.clone())
+                        } else if ch.name == "root" && ch.args.len() >= 1u64 {
+                            rt = .Some(ch.args[0u64].value.clone())
+                        } else if ch.name == "alias" && ch.args.len() >= 1u64 {
+                            al = .Some(ch.args[0u64].value.clone())
+                        }
+                    }
+                    j += 1u64
+                }
+                out.push(LocationBlock {
+                    spec: move spec,
+                    proxy_pass: move pp,
+                    root: move rt,
+                    alias: move al,
+                    span: d.span,
+                })
+            }
+            // Recurse for nested locations
+            collect_locations(children, mut out)
+        } else if d.block is .Some(children) {
+            collect_locations(children, mut out)
+        }
+        i += 1u64
+    }
+}
+
+/// Find and extract all `upstream name { ... }` blocks in `cfg` (DFS pre-order).
+pub fn find_upstreams(cfg: NginxConfig) -> Vec<UpstreamBlock> {
+    let out: Vec<UpstreamBlock> = []
+    collect_upstreams(cfg.directives, mut out)
+    out
+}
+
+priv fn collect_upstreams(dirs: [Directive], mut out: Vec<UpstreamBlock>) {
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        let d: view Directive = dirs[i]
+        if d.name == "upstream" && d.block is .Some(children) && d.args.len() == 1u64 {
+            let servers: Vec<UpstreamServer> = []
+            let ka: Option<u32> = .None
+            let j: u64 = 0u64
+            let m: u64 = children.len()
+            while j < m {
+                if children.get_view(j) is .Some(ch) {
+                    if ch.name == "server" {
+                        if (try parse_upstream_server(ch)) is .Ok(us) {
+                            servers.push(move us)
+                        }
+                    } else if ch.name == "keepalive" && ch.args.len() >= 1u64 {
+                        if parse_ascii_u64(ch.args[0u64].value) is .Some(kv) {
+                            if kv <= 4294967295u64 {
+                                ka = .Some(kv.to_u32())
+                            }
+                        }
+                    }
+                }
+                j += 1u64
+            }
+            out.push(UpstreamBlock {
+                name: d.args[0u64].value.clone(),
+                servers: move servers,
+                keepalive: ka,
+                span: d.span,
+            })
+        } else if d.block is .Some(children) {
+            collect_upstreams(children, mut out)
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic Configuration Validator
+// ---------------------------------------------------------------------------
+
+/// Severity of a diagnostic returned by [[validate_config]].
+@derive(Copy, Eq, Show)
+pub enum ValidationSeverity {
+    Error
+    Warning
+}
+
+/// A semantic validation finding on a parsed [[NginxConfig]].
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub severity: ValidationSeverity
+    pub directive: str
+    pub message: str
+    pub span: Span
+}
+
+/// Check if `b` is a valid `$ident` variable name (used by `set` and `map`).
+priv fn is_valid_dollar_var(s: view str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2u64 || b[0u64] != 0x24u8 {
+        return false
+    }
+    let c1: u8 = b[1u64]
+    if !((c1 >= 0x61u8 && c1 <= 0x7Au8) || (c1 >= 0x41u8 && c1 <= 0x5Au8) || c1 == 0x5Fu8) {
+        return false
+    }
+    let i: u64 = 2u64
+    while i < b.len() {
+        if !is_var_cont_byte(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate semantic rules across all directives in `cfg` and return all issues found.
+pub fn validate_config(cfg: NginxConfig) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    validate_slice(cfg.directives, "", mut issues)
+    issues
+}
+
+priv fn push_issue(mut issues: Vec<ValidationIssue>, sev: ValidationSeverity, name: str, msg: str, span: Span) {
+    issues.push(ValidationIssue { severity: sev, directive: name.clone(), message: msg.clone(), span: span })
+}
+
+priv fn validate_slice(dirs: [Directive], parent: view str, mut issues: Vec<ValidationIssue>) {
+    let i: u64 = 0u64
+    let n: u64 = dirs.len()
+    while i < n {
+        let d: view Directive = dirs[i]
+        validate_directive(d, parent, mut issues)
+        if d.block is .Some(children) {
+            validate_slice(children, d.name, mut issues)
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_directive(d: Directive, parent: view str, mut issues: Vec<ValidationIssue>) {
+    let name: view str = d.name
+    let argc: u64 = d.args.len()
+
+    if name == "listen" {
+        if (try parse_listen_spec(d)) is .Err(_) {
+            push_issue(mut issues, .Error, "listen", "invalid listen address or parameter", d.span)
+        }
+        return
+    }
+    if name == "location" {
+        if (try parse_location_spec(d)) is .Err(_) {
+            push_issue(mut issues, .Error, "location", "invalid location modifier or missing block", d.span)
+        }
+        return
+    }
+    if name == "return" {
+        if (try parse_http_return(d)) is .Err(_) {
+            push_issue(mut issues, .Error, "return", "invalid return status code or URL", d.span)
+        }
+        return
+    }
+    if name == "upstream" {
+        if !d.is_block() || argc != 1u64 {
+            push_issue(mut issues, .Error, "upstream", "upstream requires exactly one pool name and a block", d.span)
+        } else if d.block is .Some(children) && children.is_empty() {
+            push_issue(mut issues, .Warning, "upstream", "upstream block has no backend servers", d.span)
+        }
+        return
+    }
+    if name == "server" {
+        if parent == "upstream" {
+            if (try parse_upstream_server(d)) is .Err(_) {
+                push_issue(mut issues, .Error, "server", "invalid upstream server entry", d.span)
+            }
+        } else if !d.is_block() {
+            push_issue(mut issues, .Error, "server", "server directive outside upstream must be a block", d.span)
+        }
+        return
+    }
+    if name == "http" || name == "events" || name == "stream" {
+        if !d.is_block() || argc != 0u64 {
+            push_issue(mut issues, .Error, d.name, "block takes no arguments and requires '{ ... }'", d.span)
+        }
+        return
+    }
+    if name == "map" {
+        if !d.is_block() || argc != 2u64 {
+            push_issue(mut issues, .Error, "map", "map requires source expression, target $$variable, and a block", d.span)
+        } else if !is_valid_dollar_var(d.args[1u64].value) {
+            push_issue(mut issues, .Error, "map", "map target must be a valid $$variable name", d.args[1u64].span)
+        }
+        return
+    }
+    if name == "set" {
+        if d.is_block() || argc != 2u64 {
+            push_issue(mut issues, .Error, "set", "set requires exactly $$variable and value", d.span)
+        } else if !is_valid_dollar_var(d.args[0u64].value) {
+            push_issue(mut issues, .Error, "set", "set target must be a valid $$variable name", d.args[0u64].span)
+        }
+        return
+    }
+    if name == "proxy_pass" {
+        if d.is_block() || argc != 1u64 {
+            push_issue(mut issues, .Error, "proxy_pass", "proxy_pass requires exactly one upstream URL", d.span)
+        }
+        return
+    }
+    if name == "add_header" {
+        if d.is_block() || argc < 2u64 || argc > 3u64 {
+            push_issue(mut issues, .Error, "add_header", "add_header requires name, value, and optional 'always'", d.span)
+        } else if argc == 3u64 && d.args[2u64].value != "always" {
+            push_issue(mut issues, .Error, "add_header", "third argument to add_header must be 'always'", d.args[2u64].span)
+        }
+        return
+    }
+    if name == "rewrite" {
+        if d.is_block() || argc < 2u64 || argc > 3u64 {
+            push_issue(mut issues, .Error, "rewrite", "rewrite requires regex, replacement, and optional flag", d.span)
+        } else if argc == 3u64 {
+            let fl: view str = d.args[2u64].value
+            if fl != "last" && fl != "break" && fl != "redirect" && fl != "permanent" {
+                push_issue(mut issues, .Error, "rewrite", "rewrite flag must be last, break, redirect, or permanent", d.args[2u64].span)
+            }
+        }
+        return
+    }
+    if name == "if" {
+        if !d.is_block() || argc == 0u64 {
+            push_issue(mut issues, .Error, "if", "if requires a parenthesized condition and a block", d.span)
+        } else {
+            let first: view str = d.args[0u64].value
+            let last: view str = d.args[argc - 1u64].value
+            if !first.starts_with("(") || !last.ends_with(")") {
+                push_issue(mut issues, .Error, "if", "if condition must be enclosed in parentheses", d.span)
+            }
+        }
+        return
+    }
+    if name == "gzip" || name == "etag" || name == "daemon" || name == "master_process" || name == "proxy_buffering" {
+        if d.is_block() || argc != 1u64 {
+            push_issue(mut issues, .Error, d.name, "boolean directive requires a single 'on' or 'off' argument", d.span)
+        } else {
+            let v: view str = d.args[0u64].value
+            if v != "on" && v != "off" {
+                push_issue(mut issues, .Error, d.name, "expected 'on' or 'off'", d.args[0u64].span)
+            }
+        }
+    }
+}
